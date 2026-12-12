@@ -1,18 +1,9 @@
-import { test, before, after } from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chromium } from 'playwright';
-import { serve } from '../scripts/serve.mjs';
+import { testSite } from './site.mjs';
 
-let browser, server, base;
-before(async () => {
-  server = await serve(0);
-  base = `http://127.0.0.1:${server.address().port}`;
-  browser = await chromium.launch({ channel: 'chromium', headless: true });
-});
-after(async () => {
-  await browser?.close();
-  server?.close();
-});
+const { browser, base } = await testSite();
+
 async function fixture(personality = 'dreamy') {
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
   await page.goto(`${base}/pointer.html?autostart=off`);
@@ -26,7 +17,7 @@ async function fixture(personality = 'dreamy') {
     const frame = runtime.frame;
     runtime.frame = (now) => {
       frame(now);
-      if (runtime.lastSpiderOptions?.attention && inputAt) {
+      if (runtime.spider.pose?.attention && inputAt) {
         feedback.push(performance.now() - inputAt);
         inputAt = 0;
       }
@@ -43,6 +34,50 @@ async function aim(page, id, x = 80) {
 async function phase(page, mode) {
   await page.waitForFunction((mode) => runtime.mode === mode, mode, { polling: 'raf' });
 }
+
+test('each bite contains the pointed word, including neighbors on the same line', async () => {
+  const page = await fixture('curious');
+  try {
+    const points = await page.locator('#track').evaluate((line) => {
+      const text = line.firstChild;
+      return ['Amber', 'letters', 'trace'].map((word) => {
+        const start = text.data.indexOf(word);
+        const range = document.createRange();
+        range.setStart(text, start);
+        range.setEnd(text, start + word.length);
+        const r = range.getBoundingClientRect();
+        return { word, x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      });
+    });
+    for (const [i, { word, x, y }] of points.entries()) {
+      await page.mouse.move(x, y);
+      await page.waitForFunction((i) => runtime.fragments.length > i, i, { timeout: 7000 });
+      const bite = await page.evaluate((i) => runtime.fragments[i].target.text, i);
+      assert.equal(bite, word);
+    }
+    await page.mouse.move(points[0].x, points[0].y);
+    await page.waitForTimeout(1000);
+    assert.equal(await page.evaluate(() => runtime.fragments.length), 3);
+    await page.keyboard.press('Escape');
+    assert.equal(await page.evaluate(() => CSS.highlights.size), 0);
+  } finally {
+    await page.close();
+  }
+});
+
+test('switching to cursor guidance cancels a pending automatic bite', async () => {
+  const page = await fixture();
+  try {
+    await page.evaluate(() => runtime.configure({ followMouse: false }));
+    await phase(page, 'prepare');
+    await page.evaluate(() => runtime.configure({ followMouse: true }));
+    await page.waitForTimeout(1000);
+    assert.equal(await page.evaluate(() => runtime.fragments.length), 0);
+    assert.equal(await page.evaluate(() => runtime.selection.size), 0);
+  } finally {
+    await page.close();
+  }
+});
 async function still(page, read = () => scrollY) {
   await page.waitForTimeout(80);
   const before = await page.evaluate(read);
@@ -271,7 +306,8 @@ test('nested edge pursuit owns its container, stops at its boundary, and never s
 test('edge travel expires with stale input and wheel, PageDown, touch and external nested scroll yield without rearming', async () => {
   const page = await fixture('feral');
   try {
-    await page.mouse.move(1000, 995);
+    // The dock must leave the bottom edge reachable even straight down the middle.
+    await page.mouse.move(720, 982);
     await page.waitForTimeout(900);
     assert.ok(await page.evaluate(() => scrollY > 40));
     await page.waitForTimeout(2400);
@@ -337,7 +373,7 @@ test('species change, controlled visibility and blur discard uncommitted intent 
         candidate: !!runtime.candidate,
         selector: !!runtime.spider.options.selector,
         grip: !!runtime.spider.options.grip,
-        pointer: !!runtime.spider.options.pointer,
+        pointer: !!runtime.spider.options.attention,
       })),
       { candidate: false, selector: false, grip: false, pointer: false },
     );

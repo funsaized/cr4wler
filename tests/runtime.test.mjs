@@ -1,9 +1,8 @@
-import { test, before, after } from 'node:test';
+import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
-import { chromium } from 'playwright';
 import { build, transform } from 'esbuild';
 import { readFile } from 'node:fs/promises';
-import { serve } from '../scripts/serve.mjs';
+import { testSite } from './site.mjs';
 
 const { code } = await transform(await readFile('src/runtime-quality.ts', 'utf8'), {
   loader: 'ts',
@@ -32,11 +31,9 @@ test('quality sheds decoration only after sustained pressure and recovers slowly
   assert.equal(quality.level, 0);
 });
 
-let browser, server, base, bundle;
+const { browser, base } = await testSite();
+let bundle;
 before(async () => {
-  server = await serve(0);
-  base = `http://127.0.0.1:${server.address().port}`;
-  browser = await chromium.launch({ channel: 'chromium', headless: true });
   const result = await build({
     stdin: {
       contents:
@@ -49,16 +46,55 @@ before(async () => {
   });
   bundle = result.outputFiles[0].text;
 });
-after(async () => {
-  await browser?.close();
-  server?.close();
-});
+
 async function fixture() {
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
   await page.goto(`${base}/reference.html?autostart=off`);
   await page.addScriptTag({ content: bundle });
   return page;
 }
+
+test('ordinary visits draw once per frame on one canvas and keep joint reports off the page', async () => {
+  const page = await fixture();
+  try {
+    await page.evaluate(() => {
+      globalThis.peak = { draw: 0, surfaces: 0 };
+      let counts;
+      const frame = runtime.frame;
+      runtime.frame = (now) => {
+        counts = { draw: 0, surfaces: 0 };
+        frame(now);
+        for (const key of Object.keys(counts)) peak[key] = Math.max(peak[key], counts[key]);
+      };
+      runtime.summon({ followMouse: true });
+      for (const [target, method, key] of [
+        [runtime.spider, 'render', 'draw'],
+        [runtime.pageSurfaces, 'update', 'surfaces'],
+      ]) {
+        const original = target[method].bind(target);
+        target[method] = (...args) => {
+          counts[key]++;
+          return original(...args);
+        };
+      }
+    });
+    await page.waitForFunction(() => runtime.time > 0.1);
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.waitForFunction(() => runtime.status().phase === 'quiet' && !runtime.raf);
+    assert.deepEqual(
+      await page.evaluate(() => ({
+        peak,
+        reports: runtime.host.shadowRoot.querySelectorAll('[data-rig]').length,
+        canvases: runtime.host.shadowRoot.querySelectorAll('canvas').length,
+        finite: runtime.spider.diagnostics.finite,
+      })),
+      { peak: { draw: 1, surfaces: 1 }, reports: 0, canvases: 1, finite: true },
+    );
+  } finally {
+    await page.close();
+  }
+});
 
 test('Pause, hidden tabs, Reset and pagehide leave no runtime animation or detached controls', async () => {
   const page = await fixture();
@@ -173,8 +209,7 @@ test('pinch zoom and nested scrolling keep paused projections in viewport coordi
       const abort = new AbortController();
       const [target] = await scanTargets(abort.signal);
       abort.abort();
-      runtime.candidate = target;
-      runtime.strike();
+      runtime.strike(target, runtime.contactFor(target));
     });
     const cdp = await page.context().newCDPSession(page);
     await cdp.send('Emulation.setPageScaleFactor', { pageScaleFactor: 1.25 });
@@ -278,10 +313,9 @@ test('geometry batches range reads before shard rebuild writes; quality preserve
       abort.abort();
       runtime.quality.level = 2;
       for (const target of targets.slice(0, 6)) {
-        runtime.candidate = target;
-        runtime.strike();
+        runtime.strike(target, runtime.contactFor(target));
       }
-      runtime.current = null;
+      runtime.enter({ phase: 'scan' });
       document.fonts.dispatchEvent(new Event('loadingdone'));
       const fontInvalidated = runtime.fragments.every((record) => record.layoutDirty);
       let writes = 0,

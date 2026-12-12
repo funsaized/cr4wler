@@ -1,25 +1,22 @@
-import { copy, spiderTypes } from './vocabulary';
-import { intensityLabel, statusLabel, paintCopy, paintSummon } from './messaging';
+import { spiderTypes } from './vocabulary';
+import { intensityLabel, statusLabel, paintCopy } from './messaging';
 import { Cr4wler } from './engine';
 import { touchOnlyMedia, type Settings, type Status } from './types';
-import { loadPreferences, savePreferences, needsHint, rememberHint } from './preferences';
+import { loadPreferences, savePreferences } from './preferences';
 
 type PlaygroundState = {
   engine: Cr4wler;
   initialized: boolean;
-  disposeBindings?: () => void;
+  bindings?: AbortController;
   resumeAfterCache?: Status;
 };
 const scope = globalThis as typeof globalThis & { __cr4wlerPlayground?: PlaygroundState };
 // One controller per document survives repeated bundles, remounts and cached history returns.
 const state = (scope.__cr4wlerPlayground ??= { engine: new Cr4wler(), initialized: false });
-state.disposeBindings?.();
-const bindings = new AbortController();
-let unsubscribe: (() => void) | undefined;
-state.disposeBindings = () => {
-  bindings.abort();
-  unsubscribe?.();
-};
+state.bindings?.abort();
+state.engine.onControlsChange = undefined;
+state.bindings = new AbortController();
+const { signal } = state.bindings;
 
 function initialize() {
   paintCopy();
@@ -28,7 +25,7 @@ function initialize() {
     const themeLink = document.querySelector<HTMLAnchorElement>('#archive-theme');
     if (themeLink) {
       themeLink.href = 'reference.html';
-      themeLink.textContent = 'Daylight archive ↗';
+      themeLink.textContent = 'Light mode';
     }
   }
 
@@ -60,7 +57,7 @@ function initialize() {
         const link = document.createElement('a');
         link.id = `reference-target-${volume}-${item + 1}`;
         link.href = `#reference-volume-${volume === 60 ? 1 : volume + 1}`;
-        link.textContent = topics[(item + volume) % topics.length];
+        link.textContent = topics[(item + volume) % topics.length]!;
         const journal = document.createElement('i');
         journal.textContent = ` Journal of Digital Wildlife ${volume} (${item + 1}), `;
         const doi = document.createElement('a');
@@ -78,96 +75,62 @@ function initialize() {
   }
 
   const engine = state.engine;
-  const summon = document.querySelector<HTMLButtonElement>('#demo-summon')!,
-    pause = document.querySelector<HTMLButtonElement>('#demo-pause')!,
-    restore = document.querySelector<HTMLButtonElement>('#demo-restore')!,
-    personality = document.querySelector<HTMLSelectElement>('#demo-personality')!,
-    intensity = document.querySelector<HTMLInputElement>('#demo-intensity')!,
-    follow = document.querySelector<HTMLInputElement>('#demo-follow')!,
-    level = document.querySelector<HTMLElement>('#demo-level')!,
-    status = document.querySelector<HTMLElement>('#demo-status')!;
-  if (!summon || !pause || !restore || !personality || !intensity || !follow || !level || !status)
-    return;
-  const settings = (): Settings => ({
-    personality: personality.value as Settings['personality'],
-    intensity: Number(intensity.value) / 100,
-    followMouse: follow.checked,
-  });
-  let painted = '';
+  const summon = document.querySelector<HTMLButtonElement>('#demo-summon'),
+    personality = document.querySelector<HTMLSelectElement>('#demo-personality'),
+    intensity = document.querySelector<HTMLInputElement>('#demo-intensity'),
+    follow = document.querySelector<HTMLInputElement>('#demo-follow'),
+    level = document.querySelector<HTMLElement>('#demo-level'),
+    status = document.querySelector<HTMLElement>('#demo-status');
+  if (!summon || !personality || !intensity || !follow || !level || !status) return;
+  personality.replaceChildren(
+    ...Object.entries(spiderTypes).map(([key, type]) => new Option(type.name, key)),
+  );
   const touchOnly = matchMedia(touchOnlyMedia);
-  function paint() {
-    const s = engine.status();
-    const signature = JSON.stringify([
-      s.active,
-      s.paused,
-      s.reducedMotion,
-      s.personality,
-      s.intensity,
-      s.followMouse,
-      s.recordLimitReached,
-      touchOnly.matches,
-    ]);
-    if (signature === painted) return;
-    painted = signature;
+  const description = document.querySelector('#demo-description');
+  engine.onControlsChange = (s) => {
     personality.value = s.personality;
     intensity.value = String(Math.round(s.intensity * 100));
     follow.checked = s.followMouse;
+    follow.disabled = touchOnly.matches;
     level.textContent = intensityLabel(s.intensity);
-    summon.disabled = s.active;
-    pause.disabled = restore.disabled = !s.active;
-    pause.textContent = s.paused ? copy.resume : copy.pause;
-    paintSummon(summon, s.active);
+    summon.hidden = summon.disabled = s.active;
     status.textContent = statusLabel(s, touchOnly.matches);
-    const badge = document.querySelector('#demo-state');
-    if (badge)
-      badge.textContent = s.active
-        ? s.paused
-          ? 'PAUSED'
-          : s.reducedMotion
-            ? 'QUIET'
-            : 'ACTIVE'
-        : 'READY';
-    const description = document.querySelector('#demo-description');
     if (description) description.textContent = spiderTypes[s.personality].description;
-  }
+  };
   function launch() {
-    engine.summon(settings(), needsHint());
-    rememberHint();
+    engine.summon();
   }
-  const signal = bindings.signal;
-  touchOnly.addEventListener('change', paint, { signal });
-  summon.addEventListener(
-    'click',
-    () => {
-      launch();
-      paint();
-    },
-    { signal },
-  );
-  pause.addEventListener(
-    'click',
-    () => {
-      engine.pause();
-      paint();
-    },
-    { signal },
-  );
-  restore.addEventListener(
-    'click',
-    () => {
-      engine.restore();
-      paint();
-    },
-    { signal },
-  );
+  summon.addEventListener('click', launch, { signal });
   const configure = () => {
-    engine.configure(settings());
-    savePreferences(settings());
-    paint();
+    const settings: Settings = {
+      personality: personality.value as Settings['personality'],
+      intensity: Number(intensity.value) / 100,
+      followMouse: follow.checked,
+    };
+    engine.configure(settings);
+    savePreferences(settings);
   };
   personality.addEventListener('change', configure, { signal });
   follow.addEventListener('change', configure, { signal });
   intensity.addEventListener('input', configure, { signal });
+  const menu = document.querySelector<HTMLDetailsElement>('#settings');
+  if (menu) {
+    const dismiss = (event: Event) => {
+      if (menu.open && !event.composedPath().includes(menu)) menu.open = false;
+    };
+    document.addEventListener('pointerdown', dismiss, { signal });
+    document.addEventListener('focusin', dismiss, { signal });
+    window.addEventListener(
+      'keydown',
+      (event) => {
+        if (event.key !== 'Escape' || !menu.open) return;
+        event.stopPropagation();
+        menu.open = false;
+        menu.querySelector('summary')?.focus();
+      },
+      { capture: true, signal },
+    );
+  }
   document
     .querySelector('#fixture-form')
     ?.addEventListener('submit', (e) => e.preventDefault(), { signal });
@@ -188,25 +151,21 @@ function initialize() {
         engine.summon(previous);
         if (previous.paused) engine.pause();
       }
-      paint();
     },
     { signal },
   );
-  unsubscribe = engine.subscribe(paint);
   if (!state.initialized) {
     state.initialized = true;
     engine.configure(loadPreferences());
-    paint();
     // Explicit harness opt-out prevents a standalone engine competing with an installed extension.
     if (new URLSearchParams(location.search).get('autostart') !== 'off') launch();
-  }
-  paint();
+  } else engine.onControlsChange(engine.status());
 }
 
 if (document.readyState === 'loading') {
   document.addEventListener('DOMContentLoaded', initialize, {
     once: true,
-    signal: bindings.signal,
+    signal,
   });
 } else {
   initialize();

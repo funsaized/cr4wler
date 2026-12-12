@@ -1,6 +1,6 @@
 /** Only decorations adapt. Long suspensions are not evidence of sustained load. */
 export class RuntimeQuality {
-  level = 0;
+  level: 0 | 1 | 2 = 0;
   private slow = 0;
   private fast = 0;
   private cooldown = 0;

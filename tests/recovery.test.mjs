@@ -1,9 +1,8 @@
-import { test, before, after } from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { transform } from 'esbuild';
-import { chromium } from 'playwright';
-import { serve } from '../scripts/serve.mjs';
+import { testSite } from './site.mjs';
 
 const { code } = await transform(await readFile('src/spider.ts', 'utf8'), {
   loader: 'ts',
@@ -18,7 +17,7 @@ function rig(personality) {
   const ctx = new Proxy({}, { get: () => () => ({ addColorStop() {} }) });
   const spider = new Spider({ getContext: () => ctx, style: {}, dataset: {} });
   spider.resize(1600, 1000);
-  spider.update(0, 0, point, { personality, intensity: 0.6, reducedMotion: true });
+  spider.update(0, point, { personality, intensity: 0.6, reducedMotion: true });
   spider.age = 2;
   spider.hopCooldown = Infinity;
   return spider;
@@ -47,14 +46,14 @@ for (const personality of species) {
       max: 1,
     }));
     for (const [i, l] of spider.legs.entries()) l.contact = { id: String(i), fraction: 0.5 };
-    spider.update(1 / 60, 0, point, { ...opts, surfaces });
+    spider.update(1 / 60, point, { ...opts, surfaces });
     const moved = surfaces.map((s) => ({
       ...s,
       a: { x: s.a.x, y: s.a.y - 3 },
       b: { x: s.b.x, y: s.b.y - 3 },
     }));
     assert.equal(spider.needsRecovery({ x: 0, y: -3 }, moved), false);
-    spider.update(1 / 60, 0, point, { ...opts, surfaces: moved, surfaceDelta: { x: 0, y: -3 } });
+    spider.update(1 / 60, point, { ...opts, surfaces: moved, surfaceDelta: { x: 0, y: -3 } });
     assert.equal(spider.recovering, false);
     assert.equal(
       spider.needsRecovery({ x: 0, y: 0 }, []),
@@ -69,7 +68,7 @@ for (const personality of species) {
       rotation = 0;
     for (let f = 0; f < 150; f++) {
       const delta = { x: 0, y: f < 45 ? -180 : 180 };
-      spider.update(1 / 60, f / 60, point, {
+      spider.update(1 / 60, point, {
         ...opts,
         surfaces: [],
         surfaceDelta: delta,
@@ -107,10 +106,9 @@ for (const personality of species) {
       assert.ok(thread);
     }
     if (personality === 'dreamy') assert.ok(rotation > 0.02);
-    for (let f = 0; f < 30; f++)
-      spider.update(1 / 60, 0, spider.position, { ...opts, surfaces: [] });
+    for (let f = 0; f < 30; f++) spider.update(1 / 60, spider.position, { ...opts, surfaces: [] });
     assert.equal(spider.diagnostics.recoveryArmed, true);
-    spider.update(1 / 60, 0, spider.position, { ...opts, surfaceDelta: { x: 0, y: -500 } });
+    spider.update(1 / 60, spider.position, { ...opts, surfaceDelta: { x: 0, y: -500 } });
     assert.equal(spider.diagnostics.recoveries, 2, 'a later distinct navigation can recover again');
   });
   test(`${personality}: Pause, resize, reduced motion and species change in each entrance phase`, () => {
@@ -123,7 +121,7 @@ for (const personality of species) {
         time < Math.min(stage, spider.diagnostics.recoveryDuration - 0.02);
         time += 1 / 120
       )
-        spider.update(1 / 120, time, point, opts);
+        spider.update(1 / 120, point, opts);
       const frozen = {
         body: spider.position,
         feet: spider.feet,
@@ -131,7 +129,7 @@ for (const personality of species) {
         thread: spider.diagnostics.thread,
       };
       for (let f = 0; f < 20; f++)
-        spider.update(0, 0, point, { ...opts, surfaceDelta: { x: 0, y: -250 }, pageMoving: true });
+        spider.update(0, point, { ...opts, surfaceDelta: { x: 0, y: -250 }, pageMoving: true });
       assert.deepEqual(
         {
           body: spider.position,
@@ -144,12 +142,12 @@ for (const personality of species) {
       spider.resize(900, 600);
       bounded(spider);
       for (let f = 0; f < 90; f++) {
-        spider.update(1 / 60, 0, point, opts);
+        spider.update(1 / 60, point, opts);
         bounded(spider);
       }
       assert.equal(spider.recovering, false);
       spider.recover(point);
-      spider.update(0, 0, point, {
+      spider.update(0, point, {
         ...opts,
         personality: personality === 'feral' ? 'dreamy' : 'feral',
       });
@@ -157,7 +155,7 @@ for (const personality of species) {
       assert.equal(spider.diagnostics.thread, 0);
       bounded(spider);
       spider.recover(point);
-      spider.update(0, 0, point, { ...opts, reducedMotion: true });
+      spider.update(0, point, { ...opts, reducedMotion: true });
       assert.equal(spider.recovering, false);
       assert.equal(spider.diagnostics.thread, 0);
       bounded(spider);
@@ -165,16 +163,8 @@ for (const personality of species) {
   });
 }
 
-let browser, server, base;
-before(async () => {
-  server = await serve(0);
-  base = `http://127.0.0.1:${server.address().port}`;
-  browser = await chromium.launch({ channel: 'chromium', headless: true });
-});
-after(async () => {
-  await browser?.close();
-  server?.close();
-});
+const { browser, base } = await testSite();
+
 for (const personality of species)
   test(
     `${personality}: real wheel/reversal, PageDown, nested scroll and next pointer preserve ownership`,
@@ -195,8 +185,8 @@ for (const personality of species)
                 mode: runtime.mode,
                 rig: runtime.spider.diagnostics,
                 edge: runtime.edgeDirection,
-                selector: runtime.lastSpiderOptions?.selector?.phase,
-                grip: !!runtime.lastSpiderOptions?.grip,
+                selector: runtime.spider.pose?.selector?.phase,
+                grip: !!runtime.spider.pose?.grip,
               });
           };
           runtime.summon({ personality, followMouse: true });

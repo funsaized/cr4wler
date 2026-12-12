@@ -1,18 +1,14 @@
 # Contributing
 
-Welcome. Keep the creature playful, the page usable, and the dependency list small.
+Keep the spider playful and the page usable. A visit should end with the reader’s edits intact.
 
-1. Fork the repository and create a focused branch.
-2. Use Node.js 22.12+; run `npm ci` and `npx playwright install chromium`.
-3. Develop with `npm run dev`. The demo and extension use the same engine.
-4. Run `npm run typecheck`, `npm run lint`, `npm test`, and `npm run format:check`. Use `npm run format` (Oxfmt) and `npm run lint:fix` (Oxlint) to apply formatting and safe lint fixes.
-5. For extension changes, run `npm run test:extension` and the manual checks in [docs/TESTING.md](docs/TESTING.md) in a profile that allows unpacked extensions.
-6. Describe the visible change, the reason for it, and what you actually tested. Include a short recording for motion changes.
+1. Work on a focused branch. Use Node.js 22.12+, `npm ci` and `npm run dev`. The demo and extension share one engine.
+2. Reproduce the behavior on a synthetic page. Add a regression that checks what the reader sees or can do.
+3. Follow [Testing](docs/TESTING.md) for checks, installation and packaging. Format only the files you changed.
+4. Describe the visible change, why it matters and what passed or failed. Include a short recording for motion changes. Keep private content out of issues and recordings.
 
-Preserve the permission boundary: no permanent host access, background browsing, remote code, content collection, site actions, or credential creation. Restoration must delete only our own effects and preserve edits made by the page or user during a session. Do not clone page HTML into the overlay.
+Keep the toolbar permission boundary and [privacy guarantees](PRIVACY.md). Copy text into the overlay only. Bound discovery, geometry reads and rendering. Preserve keyboard controls, manual scrolling, reduced motion and reliable restoration.
 
-Prefer meaningful browser behavior checks over assertions that duplicate implementation. Keep scans, fragments, rendering resolution, and per-frame work bounded. Test keyboard control and reduced motion. Do not attach private website content to issues or recordings; reproduce with the controlled playground or a minimal synthetic fixture.
+Shared wording lives in `src/vocabulary.ts`. Keep instructions literal and let the spider’s voice carry the jokes. Each activity gets a new line when the spider returns to it.
 
-For a suspected privacy or security issue, use the repository's private security reporting route if enabled, or contact its owner privately. Do not post sensitive details in a public issue. Contributions are licensed under MIT.
-
-User-facing runtime copy lives in `src/vocabulary.ts`: shared guidance, temperament descriptions, intensity labels, and short activity phrase banks. `src/messaging.ts` selects phrases on activity or temperament changes, without timers or randomness. Add variants to the relevant bank; keep Pause, Resume, Restore, accessibility guidance, and recovery instructions explicit. Static popup/playground text can opt into shared copy with `data-copy`; keep its HTML fallback readable.
+Report suspected privacy or security issues through the repository’s private reporting route if enabled, or contact the owner privately. Contributions are licensed under MIT.

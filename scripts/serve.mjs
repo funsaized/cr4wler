@@ -1,10 +1,18 @@
 import http from 'node:http';
-import { readFile } from 'node:fs/promises';
+import { readFile, readdir } from 'node:fs/promises';
 import { resolve, extname } from 'node:path';
-export function serve(port = 4173) {
-  const root = resolve('dist');
+const host = '127.0.0.1';
+export function serverOrigin(server) {
+  return `http://${host}:${server.address().port}`;
+}
+// Test scenes share the local server and stay out of the shipped build.
+export async function serve(port = 0) {
+  const dist = resolve('dist');
+  const fixtures = resolve(import.meta.dirname, '../tests/fixtures');
+  const scenes = new Set(await readdir(fixtures));
   const server = http.createServer(async (req, res) => {
     const name = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
+    const root = scenes.has(name.slice(1)) ? fixtures : dist;
     const file = resolve(root, '.' + (name === '/' ? '/playground.html' : name));
     if (!file.startsWith(root + '/')) {
       res.writeHead(403).end();
@@ -28,9 +36,12 @@ export function serve(port = 4173) {
       res.writeHead(404).end('Not found');
     }
   });
-  return new Promise((resolve) => server.listen(port, '127.0.0.1', () => resolve(server)));
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, host, () => resolve(server));
+  });
 }
 if (process.argv[1]?.endsWith('/serve.mjs')) {
-  await serve();
-  console.log('Cr4wler playground → http://127.0.0.1:4173');
+  const server = await serve(4173);
+  console.log('Cr4wler playground →', serverOrigin(server));
 }

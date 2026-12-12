@@ -5,12 +5,12 @@ export function intensityLabel(intensity: number): string {
   return `${Math.round(intensity * 100)}% · ${intensityWords[intensity < 0.33 ? 0 : intensity < 0.7 ? 1 : 2]}`;
 }
 export function statusLabel(s: Status, touchOnly = false): string {
+  if (s.phase === 'occupied') return copy.occupied;
   if (!s.active) return copy.inactive;
   if (s.paused) return copy.paused;
   if (s.reducedMotion) return copy.reducedMotion;
   if (s.recordLimitReached) return copy.limit;
-  if (touchOnly) return copy.touch;
-  return s.followMouse ? copy.following : copy.exploring;
+  return s.followMouse && !touchOnly ? copy.following : copy.exploring;
 }
 
 // Advance only when activity/personality changes. No timers, random draws, or
@@ -30,7 +30,7 @@ export function createActivityVoice() {
           ? temperamentActivities[personality][activity]
           : activities[activity];
       const index = visits.get(key) ?? 0;
-      phrase = pool[index];
+      phrase = pool[index]!;
       visits.set(key, (index + 1) % pool.length);
       previous = key;
     }
@@ -43,10 +43,4 @@ export function paintCopy(root: ParentNode = document) {
     const key = element.dataset.copy as keyof typeof copy;
     if (Object.hasOwn(copy, key)) element.textContent = copy[key];
   });
-}
-
-export function paintSummon(button: HTMLButtonElement, active: boolean) {
-  const icon = document.createElement('span');
-  icon.textContent = active ? '✦' : '↗';
-  button.replaceChildren(`${active ? copy.summoned : copy.summon} `, icon);
 }

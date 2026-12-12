@@ -1,9 +1,8 @@
-import { test, before, after } from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { transform } from 'esbuild';
-import { chromium } from 'playwright';
-import { serve } from '../scripts/serve.mjs';
+import { testSite } from './site.mjs';
 
 const { code } = await transform(await readFile('src/spider.ts', 'utf8'), {
   loader: 'ts',
@@ -56,7 +55,7 @@ function rig(personality, seed = 42) {
   const spider = new Spider({ getContext: () => ctx, style: {}, dataset: {} }, seed);
   const target = { x: 800, y: 500 };
   spider.resize(1600, 1000);
-  spider.update(0, 0, target, { personality, intensity: 0.6, reducedMotion: true });
+  spider.update(0, target, { personality, intensity: 0.6, reducedMotion: true });
   spider.age = 2;
   spider.hopCooldown = Infinity;
   const surfaces = spider.feet.map((p, i) => ({
@@ -79,8 +78,8 @@ for (const personality of species) {
     for (let frame = 0; frame < 90 * 60; frame++) {
       const wasResting = spider.legs.every((l) => !l.stepping);
       const before = spider.feet,
-        owned = spider.idleGesture?.leg;
-      spider.update(1 / 60, frame / 60, target, opts);
+        owned = spider.idleGesture?.foot?.leg;
+      spider.update(1 / 60, target, opts);
       spider.render();
       const d = spider.diagnostics;
       assert.ok(d.finite && d.maxReach <= d.reachLimit + 0.01 && d.maxBoneLength <= d.boneLimit);
@@ -89,20 +88,27 @@ for (const personality of species) {
         'one small foot action at a time',
       );
       if (spider.idleGesture) {
-        actions.add(spider.idleGesture.kind);
+        actions.add(d.idle.kind);
         const action = d.idle,
           progress = action.elapsed / action.duration;
+        if (['orient', 'crouch', 'sway'].includes(action.kind)) {
+          assert.equal(
+            spider.surfaceContacts.length,
+            spider.legs.filter((leg) => leg.contact).length,
+            'a head turn or sway must not claim an extra foot contact',
+          );
+        }
         if (['probe', 'tend'].includes(action.kind) && progress > 0.34 && progress < 0.5) {
           assert.ok(
             distance(
-              spider.feet[spider.idleGesture.leg],
-              spider.contactPoint(spider.idleGesture.edge),
+              spider.idleGesture.foot.leg.foot,
+              spider.contactPoint(spider.idleGesture.foot.edge),
             ) < 0.01,
             'a testing/tending toe actually meets its safe edge before withdrawal',
           );
         }
         for (const [i, l] of spider.legs.entries())
-          if (i !== spider.idleGesture.leg && i !== owned)
+          if (l !== spider.idleGesture.foot?.leg && l !== owned)
             assert.deepEqual(l.foot, before[i], 'supporting contacts stay planted');
       } else if (wasResting && owned === undefined && spider.legs.every((l) => !l.stepping)) {
         quietFrames++;
@@ -125,11 +131,11 @@ for (const personality of species) {
     const { spider, target, opts } = rig(personality);
     const seen = new Set();
     for (let frame = 0; frame < 100 * 60; frame++) {
-      spider.update(1 / 60, frame / 60, target, opts);
+      spider.update(1 / 60, target, opts);
       const gesture = spider.idleGesture,
         action = spider.idleScheduler.action;
-      if (!gesture || seen.has(gesture.kind) || action.elapsed < action.duration * 0.4) continue;
-      seen.add(gesture.kind);
+      if (!gesture || seen.has(action.kind) || action.elapsed < action.duration * 0.4) continue;
+      seen.add(action.kind);
       const feet = spider.feet;
       spider.interruptIdle();
       assert.deepEqual(spider.feet, feet, 'input cannot teleport a loose foot');
@@ -137,7 +143,7 @@ for (const personality of species) {
       assert.equal(spider.idleScheduler.action, null);
       const grip = { point: { x: target.x + 20, y: target.y - 35 }, progress: 0.6, color: '#fff' };
       for (let i = 0; i < 30; i++)
-        spider.update(1 / 60, 0, target, {
+        spider.update(1 / 60, target, {
           ...opts,
           idle: false,
           grip,
@@ -148,11 +154,11 @@ for (const personality of species) {
             color: '#fff',
           },
         });
-      assert.ok(spider.gripCaptured);
-      assert.deepEqual(spider.feet[spider.gripLeg], grip.point, 'item4 exact contact wins');
+      assert.ok(spider.claw?.progress === 1);
+      assert.deepEqual(spider.claw.leg.foot, grip.point, 'item4 exact contact wins');
       const destination = { x: target.x + 120, y: target.y + 40 };
       for (let i = 0; i < 180; i++) {
-        spider.update(1 / 60, 0, destination, { ...opts, idle: false });
+        spider.update(1 / 60, destination, { ...opts, idle: false });
         spider.render();
         const d = spider.diagnostics;
         assert.ok(d.finite && d.maxReach <= d.reachLimit + 0.01 && d.maxBoneLength <= d.boneLimit);
@@ -160,22 +166,14 @@ for (const personality of species) {
       }
       assert.ok(distance(spider.position, destination) < 15);
       // Return through normal gait; do not modify contacts to restart the scheduler.
-      for (let i = 0; i < 240; i++) spider.update(1 / 60, 0, target, { ...opts, idle: false });
+      for (let i = 0; i < 240; i++) spider.update(1 / 60, target, { ...opts, idle: false });
     }
     assert.equal(seen.size, personality === 'curious' ? 2 : 3);
   });
 }
 
-let browser, server, base;
-before(async () => {
-  server = await serve(0);
-  base = `http://127.0.0.1:${server.address().port}`;
-  browser = await chromium.launch({ channel: 'chromium', headless: true });
-});
-after(async () => {
-  await browser?.close();
-  server?.close();
-});
+const { browser, base } = await testSite();
+
 async function fixture(personality) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
   await page.goto(`${base}/idle.html?autostart=off`);

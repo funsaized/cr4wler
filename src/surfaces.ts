@@ -1,21 +1,16 @@
-import type { Point, PageSurface } from './spider';
-import { eligible } from './targets';
+import type { Point, PageSurface, Spider } from './spider';
+import { eligible, ignoredSurfaces, MAX_TEXT } from './targets';
 import { radiusFor, paintClipped } from './paint-geometry';
 
-interface Anchor {
+type ObjectKind = Exclude<PageSurface['kind'], 'text'>;
+type Anchor = {
   id: number;
   element: HTMLElement;
-  kind: PageSurface['kind'];
-  node?: Text;
-  range?: Range;
-  text?: string;
   shape: string;
   generation: number;
   segments: PageSurface[];
-}
+} & ({ kind: 'text'; range: Range; text: string } | { kind: ObjectKind });
 const LIMIT = 40;
-const ignored =
-  'form,input,textarea,select,iframe,canvas,video,audio,svg,dialog,[popover],[contenteditable]:not([contenteditable="false"]),[aria-hidden="true"],[hidden],[inert],[data-cr4wler-ignore]';
 const clamp = (n: number, a: number, b: number) => Math.max(a, Math.min(b, n));
 
 /** Read-only, local geometry. No document walk, observers, timers or page actions.
@@ -40,6 +35,10 @@ export class PageSurfaces {
   private discoveryCursor = 0;
   private discoveryPending = false;
 
+  /** A bite may remove a support between discovery and touchdown. */
+  get current(): readonly PageSurface[] {
+    return this.segments;
+  }
   get diagnostics() {
     return {
       anchors: this.anchors.size,
@@ -97,22 +96,26 @@ export class PageSurfaces {
   update(
     time: number,
     revision: number,
-    body: Point,
+    spider: Pick<Spider, 'position' | 'feet' | 'surfaceContacts'>,
     destination: Point,
-    feet: Point[],
-    retained: readonly string[],
-    contacts: readonly { id: string; fraction: number }[] = [],
   ): readonly PageSurface[] {
-    const moved = Math.hypot(body.x - this.center.x, body.y - this.center.y) > 45;
     const dirty = revision !== this.revision;
-    if (
+    const body = spider.position;
+    const refresh = dirty || time >= this.nextRefresh;
+    const discover =
       time >= this.nextDiscovery &&
-      (moved || dirty || !this.anchors.size || this.discoveryPending)
-    ) {
+      (dirty ||
+        !this.anchors.size ||
+        this.discoveryPending ||
+        Math.hypot(body.x - this.center.x, body.y - this.center.y) > 45);
+    // Feet and contacts are snapshots. Only copy them on an actual read pass.
+    if (!discover && !refresh) return this.segments;
+    const contacts = spider.surfaceContacts;
+    if (discover) {
       this.nextDiscovery = time + 0.24;
       this.center = { ...body };
       this.discoveries++;
-      const used = new Set(retained);
+      const used = new Set(contacts.map((c) => c.id));
       for (const [node, anchor] of this.anchors) {
         const nearby = anchor.segments.some((s) => {
           const x = (s.a.x + s.b.x) / 2;
@@ -121,36 +124,34 @@ export class PageSurfaces {
         });
         if (!node.isConnected || !nearby) this.anchors.delete(node);
       }
-      this.discoveryPending = this.discover(body, destination, feet);
+      this.discoveryPending = this.discover(body, destination, spider.feet);
     }
-    if (dirty || time >= this.nextRefresh) {
+    if (refresh) {
       this.nextRefresh = time + 0.15;
       this.revision = revision;
       this.refreshes++;
-      this.measure(body, retained, contacts);
+      this.measure(body, contacts);
     }
     return this.segments;
   }
 
-  private add(node: Node, element: HTMLElement, kind: PageSurface['kind'], offset = 0) {
+  private add(element: HTMLElement, source: Text | ObjectKind, offset = 0) {
+    const node = source instanceof Text ? source : element;
     if (this.isMasked(node) || this.anchors.has(node) || this.anchors.size >= LIMIT) return;
     let id = this.identities.get(node);
     if (!id) {
       id = this.nextId++;
       this.identities.set(node, id);
     }
-    const anchor: Anchor = { id, element, kind, shape: '', generation: 0, segments: [] };
-    if (node instanceof Text) {
-      if (!eligible(element) || node.length < 4 || node.length > 12000) return;
-      const start = Math.max(0, Math.min(node.length - 1, offset) - 128);
-      const range = document.createRange();
-      range.setStart(node, start);
-      range.setEnd(node, Math.min(node.length, start + 384));
-      anchor.node = node;
-      anchor.range = range;
-      anchor.text = range.toString();
-    }
-    this.anchors.set(node, anchor);
+    const anchor = { id, element, shape: '', generation: 0, segments: [] };
+    if (source instanceof Text) {
+      if (!eligible(element) || source.length < 4 || source.length > MAX_TEXT) return;
+      const start = Math.max(0, Math.min(source.length - 1, offset) - 128);
+      const range = new Range();
+      range.setStart(source, start);
+      range.setEnd(source, Math.min(source.length, start + 384));
+      this.anchors.set(node, { ...anchor, kind: 'text', range, text: range.toString() });
+    } else this.anchors.set(node, { ...anchor, kind: source });
   }
 
   private discover(body: Point, destination: Point, feet: Point[]) {
@@ -175,11 +176,11 @@ export class PageSurfaces {
       const x = clamp(p.x, 2, innerWidth - 2),
         y = clamp(p.y, 2, innerHeight - 2);
       const hit = document.elementFromPoint(x, y);
-      if (!(hit instanceof HTMLElement) || hit.closest(ignored)) continue;
+      if (!(hit instanceof HTMLElement) || hit.closest(ignoredSurfaces)) continue;
       const caret = document.caretRangeFromPoint?.(x, y);
       if (caret?.startContainer instanceof Text && hit.contains(caret.startContainer)) {
         const node = caret.startContainer;
-        if (node.parentElement) this.add(node, node.parentElement, 'text', caret.startOffset);
+        if (node.parentElement) this.add(node.parentElement, node, caret.startOffset);
       }
       let element: HTMLElement | null = hit;
       for (let depth = 0; element && depth < 6; depth++, element = element.parentElement) {
@@ -187,17 +188,17 @@ export class PageSurfaces {
         if (visited.has(element)) continue;
         visited.add(element);
         const style = getComputedStyle(element);
-        if (element.matches('img')) this.add(element, element, 'image');
-        else if (element.matches('button,[role="button"],a')) this.add(element, element, 'button');
+        if (element.matches('img')) this.add(element, 'image');
+        else if (element.matches('button,[role="button"],a')) this.add(element, 'button');
         else if (
           /^(article|section|figure|li)$/i.test(element.tagName) ||
           parseFloat(style.borderTopWidth) > 0 ||
           (style.backgroundColor !== 'rgba(0, 0, 0, 0)' && style.backgroundColor !== 'transparent')
         )
-          this.add(element, element, 'card');
+          this.add(element, 'card');
         for (const child of element.childNodes) {
           if (textBudget-- <= 0) break;
-          if (child instanceof Text) this.add(child, element, 'text');
+          if (child instanceof Text) this.add(element, child);
         }
       }
     }
@@ -205,11 +206,7 @@ export class PageSurfaces {
     return false;
   }
 
-  private measure(
-    body: Point,
-    retained: readonly string[],
-    contacts: readonly { id: string; fraction: number }[],
-  ) {
+  private measure(body: Point, contacts: Spider['surfaceContacts']) {
     const rectCache = new Map<Element, DOMRect>();
     const styleCache = new Map<Element, CSSStyleDeclaration>();
     // Many text anchors share a clipping chain. Cache scalar paint facts only
@@ -262,7 +259,7 @@ export class PageSurfaces {
       }
       return rect;
     };
-    const used = new Set(retained);
+    const used = new Set(contacts.map((c) => c.id));
     this.segments = [];
     const checks: { segment: PageSurface; element: HTMLElement; inward: Point }[] = [];
     for (const [node, anchor] of this.anchors) {
@@ -270,11 +267,11 @@ export class PageSurfaces {
       if (
         !node.isConnected ||
         this.isMasked(node) ||
-        element.closest(ignored) ||
-        (anchor.node &&
-          (anchor.node.parentElement !== element ||
+        element.closest(ignoredSurfaces) ||
+        (anchor.kind === 'text' &&
+          (node.parentElement !== element ||
             !eligible(element) ||
-            anchor.range?.toString() !== anchor.text))
+            anchor.range.toString() !== anchor.text))
       ) {
         this.anchors.delete(node);
         continue;
@@ -325,7 +322,7 @@ export class PageSurfaces {
         continue;
       }
       let rects: DOMRect[];
-      if (anchor.range) {
+      if (anchor.kind === 'text') {
         this.reads++;
         rects = Array.from(anchor.range.getClientRects()).slice(0, 8);
       } else rects = [rectFor(element)];
@@ -361,7 +358,7 @@ export class PageSurfaces {
         for (const [origin, delta, lo, hi] of [
           [a.x, dx, left, right],
           [a.y, dy, top, bottom],
-        ]) {
+        ] as const) {
           if (Math.abs(delta) < 0.01) {
             if (origin < lo || origin > hi) return;
           } else {

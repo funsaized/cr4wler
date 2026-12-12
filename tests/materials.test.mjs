@@ -1,15 +1,12 @@
-import { test, before, after } from 'node:test';
+import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
-import { chromium } from 'playwright';
 import { build } from 'esbuild';
-import { serve } from '../scripts/serve.mjs';
+import { testSite } from './site.mjs';
 import { mkdir, writeFile } from 'node:fs/promises';
 
-let browser, server, base, helpers;
+const { browser, base } = await testSite();
+let helpers;
 before(async () => {
-  server = await serve(0);
-  base = `http://127.0.0.1:${server.address().port}`;
-  browser = await chromium.launch({ channel: 'chromium', headless: true });
   const bundle = await build({
     stdin: {
       contents:
@@ -22,10 +19,7 @@ before(async () => {
   });
   helpers = bundle.outputFiles[0].text;
 });
-after(async () => {
-  await browser?.close();
-  server?.close();
-});
+
 async function fixture(theme = 'light') {
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
   await page.goto(`${base}/materials.html?autostart=off&theme=${theme}`);
@@ -35,6 +29,238 @@ async function fixture(theme = 'light') {
   });
   return page;
 }
+
+test('a full page keeps every mark and only reopens a slot when its source changes', async () => {
+  const page = await fixture();
+  try {
+    const result = await page.evaluate(() => {
+      const grid = document.createElement('div');
+      grid.style.cssText =
+        'position:fixed;top:90px;left:80px;display:grid;grid-template-columns:repeat(24,52px);font:14px/32px monospace';
+      document.body.replaceChildren(grid);
+      for (let i = 0; i <= 512; i++) {
+        const source = document.createElement('span');
+        source.textContent = 'A' + String(i).padStart(3, '0');
+        grid.append(source);
+      }
+      runtime.summon({ followMouse: true });
+      runtime.pause();
+      // Use the real commit and projection path without waiting for 512 animations.
+      function take(i) {
+        const rect = grid.children[i].getBoundingClientRect();
+        const target = materialHelpers.targetAtPoint(rect.x + 10, rect.y + 12);
+        runtime.strike(target, runtime.contactFor(target));
+        if (!runtime.current) return;
+        runtime.current.progress = runtime.current.settleProgress = 1;
+        runtime.enter({ phase: 'scan' });
+      }
+      for (let i = 0; i <= 512; i++) take(i);
+      const count = () => [
+        runtime.highlight.size,
+        runtime.status().visibleFragments,
+        runtime.status().recordLimitReached,
+        runtime.host.shadowRoot.querySelectorAll('.piece').length,
+      ];
+      const full = count();
+      grid.children[35].textContent = 'edited';
+      runtime.refreshGeometry();
+      const edited = count();
+      take(512);
+      const refilled = count();
+      const sources = runtime.fragments.map((record) => record.target.text);
+      runtime.restore();
+      return {
+        full,
+        edited,
+        refilled,
+        sources,
+        edit: grid.children[35].textContent,
+        remaining: CSS.highlights.size,
+      };
+    });
+    assert.deepEqual(result.full, [512, 512, true, 72]);
+    assert.deepEqual(result.edited, [511, 511, false, 72]);
+    assert.deepEqual(result.refilled, result.full);
+    assert.deepEqual(
+      result.sources,
+      Array.from({ length: 513 }, (_, i) => 'A' + String(i).padStart(3, '0')).filter(
+        (s) => s !== 'A035',
+      ),
+    );
+    assert.equal(result.edit, 'edited');
+    assert.equal(result.remaining, 0);
+  } finally {
+    await page.close();
+  }
+});
+
+test('a bite keeps its point on a word hidden during reflow and shown at a different size', async () => {
+  const page = await fixture();
+  try {
+    const result = await page.evaluate(() => {
+      const word = document.createElement('span');
+      word.textContent = 'lanterns';
+      word.style.cssText = 'position:absolute;left:180px;top:280px;font:24px monospace';
+      document.body.replaceChildren(word);
+      runtime.summon({ followMouse: true });
+      runtime.pause();
+      const target = materialHelpers.targetAtPoint(220, 294);
+      const { x, y, width, height } = target.rect;
+      runtime.strike(target, { x: x + width * 0.75, y: y + height * 0.25 });
+      const bite = runtime.current;
+      const position = () => [
+        bite.impact.x / bite.target.rect.width,
+        bite.impact.y / bite.target.rect.height,
+      ];
+      const first = position();
+      word.style.display = 'none';
+      runtime.refreshGeometry();
+      const hidden = runtime.status().visibleFragments;
+      word.style.display = '';
+      word.style.fontSize = '36px';
+      runtime.refreshGeometry();
+      const last = position();
+      runtime.restore();
+      return { first, hidden, last };
+    });
+    assert.deepEqual(result, { first: [0.75, 0.25], hidden: 0, last: [0.75, 0.25] });
+  } finally {
+    await page.close();
+  }
+});
+
+test('only visible words outside live regions can be chosen or stay visible', async () => {
+  const page = await fixture();
+  try {
+    const result = await page.evaluate(async () => {
+      const parent = document.createElement('p');
+      parent.style.cssText = 'position:absolute;left:180px;top:180px;font:22px monospace';
+      const word = document.createElement('span');
+      word.textContent = 'lanterns';
+      word.style.display = 'contents';
+      parent.append(word);
+      document.body.replaceChildren(parent);
+      const range = new Range();
+      range.selectNodeContents(word);
+      const { x, y } = range.getBoundingClientRect();
+      const point = () => materialHelpers.targetAtPoint(x + 25, y + 10);
+      const scan = () => materialHelpers.scanTargets(new AbortController().signal);
+      const selected = [];
+      const probe = async (name) => {
+        const found = await scan();
+        if (point() || found.length) selected.push(name);
+      };
+      for (const name of ['status', 'alert', 'alertdialog', 'log', 'timer', 'marquee']) {
+        parent.setAttribute('role', name);
+        await probe(name);
+      }
+      parent.removeAttribute('role');
+      word.style.color = 'rgba(10,24,118,0)';
+      await probe('transparent text');
+      word.style.color = '';
+      const visible = point()?.text;
+      const [target] = await scan();
+      runtime.summon({ followMouse: true });
+      runtime.pause();
+      runtime.strike(target, { x: x + 25, y: y + 10 });
+      const mounted = async () => {
+        await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+        return !!runtime.fragments[0]?.el?.isConnected;
+      };
+      const states = [await mounted()];
+      parent.style.opacity = '0';
+      states.push(await mounted());
+      await probe('hidden ancestor');
+      parent.style.opacity = '1';
+      states.push(await mounted());
+      parent.setAttribute('role', 'status');
+      states.push(await mounted());
+      const marks = runtime.fragments.length;
+      runtime.restore();
+      return { selected, visible, states, marks };
+    });
+    assert.deepEqual(result, {
+      selected: [],
+      visible: 'lanterns',
+      states: [true, false, true, false],
+      marks: 0,
+    });
+  } finally {
+    await page.close();
+  }
+});
+
+test('aim stays on the pointed character across wrapped words and mixed text directions', async () => {
+  const page = await fixture();
+  try {
+    const misses = await page.evaluate(() => {
+      const line = document.createElement('p');
+      document.body.replaceChildren(line);
+      line.style.cssText =
+        'position:absolute;top:120px;left:100px;width:210px;font:25px/1.5 Arial;overflow-wrap:anywhere';
+      const misses = [];
+      for (const [text, dir] of [
+        ['Antidisestablishmentarianism', 'ltr'],
+        ['Ducks ate rice.', 'rtl'],
+      ]) {
+        line.dir = dir;
+        line.textContent = text;
+        const node = line.firstChild;
+        for (let i = 0; i < text.length; i++) {
+          const range = new Range();
+          range.setStart(node, i);
+          range.setEnd(node, i + 1);
+          const rect = range.getBoundingClientRect();
+          for (const fraction of [0.25, 0.75]) {
+            const hit = materialHelpers.targetAtPoint(
+              rect.x + fraction * rect.width,
+              rect.y + rect.height / 2,
+            );
+            const contains =
+              hit?.node === node && hit.range.startOffset <= i && hit.range.endOffset > i;
+            if (text[i] === ' ' ? hit : !contains) misses.push([text, i, fraction, hit?.text]);
+          }
+        }
+      }
+      return misses;
+    });
+    assert.deepEqual(misses, []);
+  } finally {
+    await page.close();
+  }
+});
+
+test('discovery measures a short line once and keeps a joined emoji intact', async () => {
+  const page = await fixture();
+  try {
+    const result = await page.evaluate(async () => {
+      const line = document.createElement('p');
+      document.body.replaceChildren(line);
+      line.style.cssText = 'position:absolute;top:120px;left:100px;width:800px;font:25px/1.5 Arial';
+      const measure = Range.prototype.getClientRects;
+      let reads = 0;
+      Range.prototype.getClientRects = function () {
+        reads++;
+        return measure.call(this);
+      };
+      const scan = async (text) => {
+        line.textContent = text;
+        const list = await materialHelpers.scanTargets(new AbortController().signal);
+        return list.map((t) => t.text);
+      };
+      const short = await scan('One short line');
+      const count = reads;
+      const [emoji] = await scan('👨‍👨‍👦‍👦'.repeat(28));
+      return { short, count, emoji };
+    });
+    assert.deepEqual(result.short, ['One short line']);
+    assert.equal(result.count, 1);
+    assert.match(result.emoji, /^(?:👨‍👨‍👦‍👦)+$/u);
+  } finally {
+    await page.close();
+  }
+});
+
 async function point(page, id) {
   return page.locator('#' + id).evaluate((el) => {
     const r = el.getBoundingClientRect();
@@ -52,15 +278,13 @@ async function strike(page, id, personality = 'curious') {
       const target = materialHelpers.targetAtPoint(
         r.x + r.width / 2,
         id === 'sample-card' ? r.bottom - 7 : r.y + r.height / 2,
-        () => true,
       );
       if (!target) throw new Error('Missing target: ' + id);
-      runtime.candidate = target;
-      runtime.strike();
+      runtime.strike(target, runtime.contactFor(target));
       if (!runtime.current) throw new Error('Strike did not commit: ' + id);
       runtime.current.progress = 1;
       runtime.refreshGeometry();
-      runtime.current = null;
+      runtime.enter({ phase: 'scan' });
     },
     { id, personality },
   );
@@ -118,7 +342,7 @@ for (const personality of ['curious', 'feral', 'dreamy']) {
           const records = await page.evaluate(() =>
             runtime.fragments.map((r) => ({
               id: r.target.element.id,
-              material: r.target.material ?? 'text',
+              material: r.target.material,
               shards: r.shards.length,
               text: r.target.text,
               complete: r.shards.map((s) => s.text).join(''),
@@ -238,7 +462,7 @@ test('Pause, interruption, reduced motion, nested scroll and Reset preserve comm
     await page.evaluate(() => {
       const record = runtime.fragments[0];
       record.progress = 0.25;
-      runtime.current = record;
+      runtime.enter({ phase: 'strike', record });
       runtime.refreshGeometry();
     });
     const frozen = await page.locator('[data-cr4wler-root] .piece').evaluate((el) => el.innerHTML);
@@ -301,8 +525,8 @@ test('editable/sensitive controls, submitters, ignored and complex panels stay o
         return {
           id: el.id,
           target:
-            materialHelpers.targetAtPoint(r.x + r.width / 2, r.y + r.height / 2, () => true)
-              ?.element.id ?? null,
+            materialHelpers.targetAtPoint(r.x + r.width / 2, r.y + r.height / 2)?.element.id ??
+            null,
         };
       };
       const result = ['fixture-input', 'fixture-password', 'fixture-editor'].map((id) =>
@@ -387,18 +611,13 @@ test('an owned panel mask removes nested original foot support immediately and r
       runtime.summon({ followMouse: true, personality: 'curious' });
       runtime.pause();
       const spider = runtime.spider;
-      runtime.lastSpiderOptions = {
+      const stance = {
         personality: 'curious',
         intensity: 0.55,
         reducedMotion: false,
       };
-      spider.update(
-        0,
-        0,
-        { x: 1000, y: 160 },
-        { ...runtime.lastSpiderOptions, reducedMotion: true },
-      );
-      spider.update(0, 0, spider.position, runtime.lastSpiderOptions);
+      spider.update(0, { x: 1000, y: 160 }, { ...stance, reducedMotion: true });
+      spider.update(0, spider.position, stance);
       spider.age = 2;
       spider.resetStance();
       const nested = card.querySelector('span');
@@ -408,14 +627,15 @@ test('an owned panel mask removes nested original foot support immediately and r
         runtime.pageSurfaces.update(
           (supportTime += 0.25),
           ++runtime.boundsRevision,
+          {
+            position: spider.position,
+            feet: [
+              { x: r.x + r.width / 2, y: r.y + r.height / 2 },
+              { x: 325, y: 235 },
+            ],
+            surfaceContacts: spider.surfaceContacts,
+          },
           spider.position,
-          spider.position,
-          [
-            { x: r.x + r.width / 2, y: r.y + r.height / 2 },
-            { x: 325, y: 235 },
-          ],
-          spider.contactIds,
-          spider.surfaceContacts,
         );
       for (let i = 0; i < 8; i++) updateSupports();
       const anchors = [...runtime.pageSurfaces.anchors.entries()];
@@ -435,8 +655,8 @@ test('an owned panel mask removes nested original foot support immediately and r
       for (const p of [leg.foot, leg.from, leg.to]) Object.assign(p, point);
       leg.contact = { id: segment.id, fraction: 0.5 };
       leg.rested = 0;
-      spider.update(0, 0, spider.position, {
-        ...runtime.lastSpiderOptions,
+      spider.update(0, spider.position, {
+        ...runtime.spider.pose,
         surfaces: updateSupports(),
       });
       spider.render();
@@ -454,18 +674,19 @@ test('an owned panel mask removes nested original foot support immediately and r
       const cache = runtime.pageSurfaces.update(
         supportTime,
         runtime.pageSurfaces.revision,
+        {
+          position: runtime.spider.position,
+          feet: [],
+          surfaceContacts: runtime.spider.surfaceContacts,
+        },
         runtime.spider.position,
-        runtime.spider.position,
-        [],
-        runtime.spider.contactIds,
-        runtime.spider.surfaceContacts,
       );
       const immediate = cache.every((s) => !originalSupportIds.includes(s.id));
       let fixed = true;
       for (let i = 0; i < 24; i++) {
         const surfaces = updateSupports();
-        runtime.spider.update(1 / 60, i / 60, runtime.spider.position, {
-          ...runtime.lastSpiderOptions,
+        runtime.spider.update(1 / 60, runtime.spider.position, {
+          ...runtime.spider.pose,
           surfaces,
         });
         runtime.spider.render();
@@ -479,7 +700,9 @@ test('an owned panel mask removes nested original foot support immediately and r
         immediate,
         nested: [...runtime.pageSurfaces.anchors.keys()].filter((node) => card.contains(node))
           .length,
-        originalContacts: runtime.spider.contactIds.filter((id) => originalSupportIds.includes(id)),
+        originalContacts: runtime.spider.surfaceContacts
+          .map((c) => c.id)
+          .filter((id) => originalSupportIds.includes(id)),
         outside: [...runtime.pageSurfaces.anchors.keys()].filter((node) => !card.contains(node))
           .length,
         fixed,
@@ -521,11 +744,8 @@ test('an owned panel mask removes nested original foot support immediately and r
         runtime.pageSurfaces.update(
           i + 1,
           i,
+          { position: runtime.spider.position, feet: [{ x: 1030, y: 255 }], surfaceContacts: [] },
           runtime.spider.position,
-          runtime.spider.position,
-          [{ x: 1030, y: 255 }],
-          [],
-          [],
         );
       }
     });
@@ -567,11 +787,7 @@ test('initial independent transforms and complex clipping cannot become object m
       for (const [node, style] of cases) {
         node.style.cssText = style;
         const r = image.getBoundingClientRect();
-        const hit = materialHelpers.targetAtPoint(
-          r.x + r.width / 2,
-          r.y + r.height / 2,
-          () => true,
-        );
+        const hit = materialHelpers.targetAtPoint(r.x + r.width / 2, r.y + r.height / 2);
         const candidates = await materialHelpers.scanTargets(new AbortController().signal);
         results.push({
           style,
@@ -683,11 +899,10 @@ test('material bitmaps and active/settled fragments stay bounded without silentl
         await img.decode();
         // Loaded identical resource; deterministic fixture strikes use the real engine.
         const r = img.getBoundingClientRect();
-        const target = materialHelpers.targetAtPoint(r.x + 80, r.y + 80, () => true);
-        runtime.candidate = target;
-        runtime.strike();
+        const target = materialHelpers.targetAtPoint(r.x + 80, r.y + 80);
+        runtime.strike(target, runtime.contactFor(target));
         if (runtime.current) runtime.current.progress = 1;
-        runtime.current = null;
+        runtime.enter({ phase: 'scan' });
       }
       runtime.refreshGeometry();
       const records = runtime.fragments;

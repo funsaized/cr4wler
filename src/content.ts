@@ -7,10 +7,19 @@ if (!scope.__cr4wler) {
   scope.__cr4wler = engine;
   chrome.runtime.onMessage.addListener((message: Command, _sender, respond) => {
     if (message?.type !== 'CR4WLER') return;
-    if (message.action === 'summon') respond(engine.summon(message.settings, message.firstUse));
-    else if (message.action === 'restore') respond(engine.restore());
-    else if (message.action === 'pause') respond(engine.pause());
-    else if (message.action === 'configure') respond(engine.configure(message.settings ?? {}));
-    else respond(engine.status());
+    switch (message.action) {
+      case 'summon':
+        return respond(engine.summon(message.settings, message.firstUse));
+      case 'restore':
+        return respond(engine.restore());
+      case 'pause':
+        return respond(engine.pause());
+      case 'configure':
+        return respond(engine.configure(message.settings));
+      case 'status':
+        return respond(engine.status());
+      default:
+        message satisfies never;
+    }
   });
 }

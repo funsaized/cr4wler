@@ -1,15 +1,21 @@
 # Privacy
 
-cr4wler 0.4.1 performs a local visual effect on a page you explicitly choose. The bundled demo starts automatically.
+cr4wler works on the tab you choose. The playground starts automatically. The extension runs locally and makes no network requests, collects no analytics and saves no browsing history.
 
-- **Permissions:** `activeTab` gives temporary access after a toolbar gesture. `scripting` injects the effect into that tab's main frame. No permanent website access is requested.
-- **Page text:** a bounded scan reads short eligible text ranges in the current viewport and copies them into inert visual fragments. That text is not sent to a background worker or any server. It is not logged, persisted, analyzed by AI, or used for training.
-- **Material pixels:** only the selected already-loaded same-origin raster image or simple panel is sampled. Up to 1,048,576 snapshot pixels remain in page memory, never exported or persisted. Cross-origin and unsupported images keep their pixels on the page and receive a small outline treatment.
-- **Protected controls:** forms, inputs, editors, submitters, dialogs, live regions, iframes, and recognized sensitive widgets are excluded. Plain type=button controls outside forms may receive an inert visual treatment; their handlers are never invoked. The heuristic cannot identify every sensitive page; activation remains your choice.
-- **Actions:** cr4wler never clicks site controls, follows site links, submits forms, changes field values, or issues requests to websites.
-- **Pointer control:** optional cursor following reads only local pointer position and eligible material at that position. Deliberate top/bottom edge hovering scrolls the viewport in bounded bursts. Manual scrolling, pause, blur, leaving, disabling follow and reduced motion stop that behavior. Pointer movement is not recorded or transmitted by the extension.
-- **Storage:** extension pages and the standalone demo use their own origin's localStorage for temperament, intensity, cursor-follow preference and a first-use hint flag. Injected content scripts never write to a visited website's storage. No page text, image, mark, pointer history or browsing history is persisted. Activity and Pause exist only in document memory. There are no cookies, accounts, analytics, telemetry or tracking identifiers. Clear that origin's data to reset preferences; see [README lifecycle rules](README.md#a-small-set-of-controls).
-- **Network:** the extension has no network functionality. All code, styles, icons, and the playground ship in the package. The playground's View source link opens GitHub only if you click it.
-- **Restore:** Escape or Restore removes the overlay, CSS highlights and owned material masks, preserving current page styles, content and user edits. Navigating away unloads the page controller; restoration releases its source and bitmap references. Up to 512 short captured records remain in page memory while you scroll; none are written to disk. Pausing freezes the effect until you resume or restore it.
+## During a visit
 
-Report a privacy issue without including real page text, private URLs, or screenshots containing sensitive information. See [CONTRIBUTING.md](CONTRIBUTING.md).
+Chrome grants temporary tab access when you use the toolbar (`activeTab`). **Summon** runs the spider in the main frame (`scripting`). The extension requests no permanent website access.
+
+The spider looks for visible text, simple panels and images that are already loaded. It copies short ranges into an overlay and can sample same-origin images or simple panels. Cross-origin images get an outline. Up to 512 marks and 1,048,576 sampled pixels can stay in the tab’s memory while you scroll. Page content stays on the device and is never saved by the extension or sent to a server or AI model.
+
+Forms, editors, submit buttons, dialogs, live regions, frames and recognized sensitive widgets are excluded. A visual effect can touch a plain button outside a form. The spider never activates it, follows a link, submits a form or changes a field. Detection can miss sensitive content, so choose where you run it.
+
+**Follow my cursor** uses the current pointer position to aim. Holding at the top or bottom edge can scroll the page or a nested area. Manual scrolling, Pause, leaving the page and reduced motion stop edge scrolling. Pointer history is never stored.
+
+**Restore** or **Esc** clears the spider, highlights, masks and fragments. Edits you or the page made during the visit stay in place.
+
+## What stays
+
+The extension and hosted demo each use their own local storage for temperament, intensity and cursor preference. The extension also remembers whether it showed the first-use hint. Clearing that origin’s data resets its preferences. The injected script never writes to the visited site’s storage.
+
+The playground’s **Add to Chrome** link opens the Chrome Web Store when you click it. For privacy concerns, [contact the maintainer privately](https://github.com/funsaized/cr4wler/blob/main/CONTRIBUTING.md) without including page text, private links or screenshots.

@@ -3,53 +3,44 @@ import type { Personality } from './types';
 // The spider's phrase cupboard. Keep controls literal and dock phrases short.
 // Plain text only: consumers use textContent, never interpret these as HTML.
 export const copy = {
-  intro: 'Eight legs. One brain cell. A magnificent sense of occasion.',
-  temperamentHelp: 'choose your tiny menace',
-  gentleEnd: 'tea with the aunties',
-  wildEnd: 'confetti incident',
-  pointerHelp: 'Hover to nominate a nibble. Page edges scroll.',
-  touchHelp: 'No pointer? Your spider forages solo. Cursor guide needs a mouse or trackpad.',
-  restoreHelp: 'Restore / Esc sends your guest home and removes its effects.',
-  inactive: 'No visitor. A vacancy for one tiny menace. Summon when you’re ready.',
-  paused: 'Paused. Eight feet up. Your trail stays here. Resume any time.',
-  reducedMotion: 'Reduced motion: eight legs tucked in. Quiet company, no new strikes.',
-  limit: 'The scrapbook is full. Restore for a fresh start.',
-  exploring: 'Active · Exploring. Inspecting the buffet. Follow my cursor lets you guide.',
-  following: 'Active · Hover chooses the next nibble. Edges scroll. Compliments to the cursor.',
-  touch: 'Active · Exploring. A self-guided snack tour. Cursor guide needs a pointer.',
+  pointerHelp: 'Hover to aim. Hold at an edge to scroll.',
+  touchHelp: 'Requires a mouse or trackpad.',
+  restoreHelp: 'Restore or Esc puts everything back.',
+  occupied: 'There’s already a spider here. Choose Restore on the page first.',
+  inactive: 'Summon here. Restore or Esc clears all the bites.',
+  paused: 'Paused. Resume to keep exploring.',
+  reducedMotion: 'Reduced motion is on. No new bites.',
+  limit: 'The page is full. Restore for a fresh start.',
+  exploring: 'Active · Exploring on its own.',
+  following: 'Active · Hover to choose the next bite.',
   summon: 'Summon your spider',
-  summoned: 'Your tiny menace is here',
   pause: 'Pause',
   resume: 'Resume',
   restore: 'Restore',
-  restoreTitle: 'Send the visitor home and remove its effects; keep your page edits',
-  hintPointer: 'Enable Follow my cursor, then hover to nominate a nibble.',
-  hintTouch: 'Your spider forages on its own. Pause keeps all eight feet still.',
-  dismissHint: 'Mind the crumbs',
-  unavailable:
-    'This page is off limits or unavailable. Even tiny menaces need permission. Try a regular website or the playground.',
-  failed:
-    'Your spider could not start or respond. A small tangle in the silk. Reload this page, then try Summon again.',
-  noTab: 'No available tab for these eight feet. Open a regular website or the playground.',
+  restoreTitle: 'Send the spider home and remove its effects. Keep your edits.',
+  hintPointer: 'Follow my cursor lets you aim.',
+  hintTouch: 'It hunts on its own. Pause stops it.',
+  unavailable: 'This page is off limits. Try a regular website or the playground.',
+  failed: 'Your spider could not start or respond. Reload this page and try again.',
+  noTab: 'No tab available. Open a regular website or the playground.',
 } as const;
 
 export const spiderTypes: Record<Personality, { name: string; cue: string; description: string }> =
   {
     curious: {
-      name: 'Widow',
+      name: 'Curious widow',
       cue: '✦',
-      description: 'Long legs. Tiny detective. Every precise little bite is strictly for research.',
+      description: 'Inspects each word before taking a tiny bite. Strictly for research.',
     },
     dreamy: {
-      name: 'Orb-weaver',
+      name: 'Dreamy orb-weaver',
       cue: '☾',
-      description:
-        'Round as a moon. Peels gently, wanders slowly, thinks the margins are a meadow.',
+      description: 'Wanders slowly and peels words off the page like petals.',
     },
     feral: {
-      name: 'Jumping spider',
+      name: 'Feral jumping spider',
       cue: '↯',
-      description: 'Big eyes. Spring-loaded opinions. Pounces first, shreds the paperwork later.',
+      description: 'Pounces first. Turns the paperwork into confetti.',
     },
   };
 
@@ -247,10 +238,10 @@ export const temperamentActivities = {
 } as const satisfies Record<Personality, Record<'scan' | 'prepare' | 'strike', Phrases>>;
 
 export const dockCopy = {
-  limit: 'marks · scrapbook full · Restore to explore again',
-  paused: 'marks · paused · eight feet up',
-  quiet: 'quiet company · toes tucked in',
-  unavailable: 'quiet visitor · highlights unavailable',
-  edge: 'edge expedition · move inward to stop',
-  following: 'marks · hover to nominate a nibble',
+  limit: 'Restore to start over',
+  paused: 'eight feet up',
+  quiet: 'reduced motion · toes tucked in',
+  unavailable: 'highlights unavailable',
+  edge: 'move inward to stop scrolling',
+  following: 'hover to aim',
 } as const;

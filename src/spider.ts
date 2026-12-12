@@ -1,3 +1,5 @@
+import type { Personality } from './types';
+
 /** Original procedural, planted-foot spider. All positions are viewport CSS pixels. */
 export interface Point {
   x: number;
@@ -19,7 +21,7 @@ interface Contact {
 }
 export interface SpiderOptions {
   intensity: number;
-  personality: 'curious' | 'feral' | 'dreamy';
+  personality: Personality;
   reducedMotion: boolean;
   /** Decorative budget only; never changes the skeleton, input or targeting. */
   quality?: number;
@@ -33,10 +35,8 @@ export interface SpiderOptions {
   };
   surface?: 'light' | 'dark';
   descending?: boolean;
-  pointer?: Point;
   /** Immediate hover attention can change while a captured strike finishes. */
   attention?: Point;
-  pursuing?: boolean;
   /** Filtered real input speed in CSS px/s; never raises temperament limits. */
   pursuitSpeed?: number;
   /** Page movement in viewport pixels; consume each scroll delta exactly once. */
@@ -49,23 +49,22 @@ export interface SpiderOptions {
 }
 
 type IdleAction = 'probe' | 'groom' | 'orient' | 'crouch' | 'reposition' | 'sway' | 'tend';
-const IDLE_ACTIONS: Record<SpiderOptions['personality'], readonly [IdleAction, number, number][]> =
-  {
-    curious: [
-      ['probe', 5, 2.8],
-      ['groom', 2, 2.4],
-    ],
-    feral: [
-      ['orient', 5, 0.85],
-      ['crouch', 3, 0.7],
-      ['reposition', 2, 1.05],
-    ],
-    dreamy: [
-      ['sway', 4, 3.6],
-      ['reposition', 3, 2.8],
-      ['tend', 3, 3.4],
-    ],
-  };
+const IDLE_ACTIONS: Record<Personality, readonly [IdleAction, number, number][]> = {
+  curious: [
+    ['probe', 5, 2.8],
+    ['groom', 2, 2.4],
+  ],
+  feral: [
+    ['orient', 5, 0.85],
+    ['crouch', 3, 0.7],
+    ['reposition', 2, 1.05],
+  ],
+  dreamy: [
+    ['sway', 4, 3.6],
+    ['reposition', 3, 2.8],
+    ['tend', 3, 3.4],
+  ],
+};
 
 /** One logical clock, one weighted action, bounded cooldowns; no timers. */
 export class IdleScheduler {
@@ -96,7 +95,7 @@ export class IdleScheduler {
     this.action = null;
     this.wait = Math.max(this.wait, 3.5);
   }
-  update(dt: number, personality: SpiderOptions['personality'], ready: boolean) {
+  update(dt: number, personality: Personality, ready: boolean) {
     if (dt <= 0) return this.action;
     this.now += dt;
     if (!ready) {
@@ -148,8 +147,25 @@ interface Leg {
   released?: boolean;
 }
 
+interface Timing {
+  anticipation: number;
+  flight: number;
+  landing: number;
+}
+type Hop = { to: Point; leg: Leg; contact: Contact; point?: Point; released?: boolean };
+type HuntHop = { reason: 'hunt'; support: Hop | null };
+type Recovery = Timing & {
+  elapsed: number;
+  from: Point;
+  to: Point;
+  feet: Point[];
+} & (HuntHop | { reason: 'scroll'; goal: Point; angle: number; edge: Point | null });
+
 interface MotionProfile {
+  scroll: Timing;
   speed: number;
+  approach: number;
+  gripTime: number;
   acceleration: number;
   braking: number;
   turnRate: number;
@@ -169,9 +185,12 @@ interface MotionProfile {
 }
 
 // Each temperament changes its skeleton, support rhythm, steering, and attention.
-const PROFILES: Record<SpiderOptions['personality'], MotionProfile> = {
+const PROFILES: Record<Personality, MotionProfile> = {
   dreamy: {
+    scroll: { anticipation: 0.16, flight: 0.42, landing: 0.2 },
     speed: 350,
+    approach: 5,
+    gripTime: 0.22,
     acceleration: 1200,
     braking: 1600,
     turnRate: 3.8,
@@ -190,7 +209,10 @@ const PROFILES: Record<SpiderOptions['personality'], MotionProfile> = {
     eyeSize: 2.15,
   },
   curious: {
+    scroll: { anticipation: 0.16, flight: 0.32, landing: 0.16 },
     speed: 650,
+    approach: 10,
+    gripTime: 0.12,
     acceleration: 2900,
     braking: 3900,
     turnRate: 8,
@@ -209,7 +231,10 @@ const PROFILES: Record<SpiderOptions['personality'], MotionProfile> = {
     eyeSize: 2.65,
   },
   feral: {
+    scroll: { anticipation: 0.065, flight: 0.22, landing: 0.1 },
     speed: 1150,
+    approach: 17,
+    gripTime: 0.075,
     acceleration: 8200,
     braking: 10000,
     turnRate: 17,
@@ -253,12 +278,7 @@ export class Spider {
   private age = 0;
   private readonly idleScheduler: IdleScheduler;
   private idleGesture: {
-    kind: IdleAction;
-    leg: number;
-    from: Point;
-    to: Point;
-    home?: Contact;
-    edge?: Contact;
+    foot?: { leg: Leg; from: Point; to: Point; home?: Contact; edge?: Contact };
     angle: number;
     turn: number;
   } | null = null;
@@ -272,11 +292,8 @@ export class Spider {
   private angle = 0;
   private scale = 1;
   private look: Point = { x: 0, y: 0 };
-  private gripLeg = -1;
-  private gripCaptured = false;
-  private gripReach = 0;
-  private gripFrom: Point = { x: 0, y: 0 };
-  private lastStep = -1;
+  private claw: { leg: Leg; from: Point; progress: number } | null = null;
+  private lastSide = 0;
   private suspension = 0;
   private crouch = 0;
   private alert = 0;
@@ -289,20 +306,7 @@ export class Spider {
   private gaitStep = 0;
   private stepCooldown = 0;
   private headAngle = 0;
-  private recovery: {
-    reason: 'scroll' | 'hunt';
-    elapsed: number;
-    from: Point;
-    to: Point;
-    feet: Point[];
-    goal: Point;
-    edge?: Point;
-    angle: number;
-    anticipation: number;
-    flight: number;
-    landing: number;
-    support?: { leg: number; contact: Contact; point?: Point; released?: boolean };
-  } | null = null;
+  private recovery: Recovery | null = null;
   private hopHeight = 0;
   private hopCooldown = 0;
   private recoveries = 0;
@@ -313,7 +317,8 @@ export class Spider {
   private silkAmount = 1;
   private silkOrigin: Point | null = null;
   private surfaceIndex = new Map<string, PageSurface>();
-  private surfaceSnapshot: readonly PageSurface[] | undefined;
+  // Callers can replace surfaces on the same options object during a jump.
+  private indexedSurfaces?: readonly PageSurface[];
   private surfaceReleases = 0;
   private pageMovement = 'fallback';
   private options: SpiderOptions = { intensity: 0.6, personality: 'curious', reducedMotion: false };
@@ -384,27 +389,29 @@ export class Spider {
   get position(): Point {
     return { ...this.body };
   }
+  get pose(): Readonly<SpiderOptions> | undefined {
+    return this.initialized ? this.options : undefined;
+  }
   get feet(): Point[] {
     return this.legs.map((leg) => ({ ...leg.foot }));
   }
-  get contactIds(): string[] {
-    const ids = this.legs.flatMap((l) =>
-      [l.contact?.id, l.landing?.id].filter((id): id is string => !!id),
-    );
-    for (const c of [this.idleGesture?.home, this.idleGesture?.edge]) if (c) ids.push(c.id);
-    return ids;
-  }
   get surfaceContacts(): Contact[] {
-    return [
-      ...this.legs.flatMap((l) => [l.contact, l.landing].filter((c): c is Contact => !!c)),
-      ...[this.idleGesture?.home, this.idleGesture?.edge].filter((c): c is Contact => !!c),
-    ];
+    const contacts: Contact[] = [];
+    for (const leg of this.legs) {
+      if (leg.contact) contacts.push(leg.contact);
+      if (leg.landing) contacts.push(leg.landing);
+    }
+    const foot = this.idleGesture?.foot;
+    if (foot?.home && foot.leg.stepping) contacts.push(foot.home);
+    if (foot?.edge && foot.leg.stepping) contacts.push(foot.edge);
+    return contacts;
   }
   get recovering(): boolean {
     return !!this.recovery;
   }
   get recoveryLanding(): Point | null {
-    return this.recovery ? { ...this.recovery.goal } : null;
+    const r = this.recovery;
+    return r ? { ...(r.reason === 'scroll' ? r.goal : r.to) } : null;
   }
   /** Retarget a detached entrance without changing its clock or route origin. */
   retargetRecovery(anchor: Point): void {
@@ -465,10 +472,10 @@ export class Spider {
       body: this.position,
       feet: this.feet,
       knees: this.legs.map((l) => ({ ...l.knee })),
-      legs: this.legs.map((l, i) => ({
+      legs: this.legs.map((l) => ({
         phase: this.recovery
           ? this.recoveryPhase
-          : i === this.gripLeg
+          : l === this.claw?.leg
             ? 'grip'
             : l.stepping
               ? 'swing'
@@ -516,7 +523,7 @@ export class Spider {
         this.body.y > this.height - 30);
     const moved = Math.hypot(delta.x, delta.y);
     const index =
-      surfaces && surfaces !== this.surfaceSnapshot
+      surfaces && surfaces !== this.indexedSurfaces
         ? new Map(surfaces.map((s) => [s.id, s]))
         : this.surfaceIndex;
     let attached = 0;
@@ -556,10 +563,10 @@ export class Spider {
   recover(
     anchor: Point,
     calm = false,
-    reason: 'scroll' | 'hunt' = 'scroll',
-    support?: { leg: number; contact: Contact },
+    movement: HuntHop | { reason: 'scroll' } = { reason: 'scroll' },
   ): void {
     if (this.recovery && !calm) return;
+    const { reason } = movement;
     this.interruptIdle();
     if (reason === 'scroll')
       this.options = { ...this.options, grip: undefined, selector: undefined };
@@ -570,10 +577,9 @@ export class Spider {
             x: clamp(anchor.x, 65, Math.max(65, this.width - 65)),
             y: clamp(anchor.y, 95, Math.max(95, this.height - 115)),
           };
-    this.gripLeg = -1;
+    this.claw = null;
     this.weightShift = { x: 0, y: 0 };
     this.lean = { x: 0, y: 0 };
-    this.gripCaptured = false;
     this.velocity.x = this.velocity.y = 0;
     this.holding = false;
     this.silkAmount = 0;
@@ -590,58 +596,32 @@ export class Spider {
       this.scrollRecoveryArmed = false;
       this.scrollQuiet = 0;
     }
-    const feral = this.options.personality === 'feral';
-    const dreamy = this.options.personality === 'dreamy';
     this.recoveries++;
-    this.recovery = {
-      reason,
+    const start = {
       elapsed: 0,
       from: { ...this.body },
       to,
-      goal: { ...to },
-      angle: this.angle,
-      edge: reason === 'scroll' && !feral ? this.returnEdge(to) : undefined,
       feet: this.feet.map((p) => {
         const b = this.bounded(p);
         return { x: b.x - this.body.x, y: b.y - this.body.y };
       }),
-      anticipation: feral
-        ? reason === 'scroll'
-          ? 0.065
-          : 0.055
-        : reason === 'scroll'
-          ? 0.16
-          : dreamy
-            ? 0.13
-            : 0.09,
-      flight: feral
-        ? reason === 'scroll'
-          ? 0.22
-          : 0.16
-        : reason === 'scroll'
-          ? dreamy
-            ? 0.42
-            : 0.32
-          : dreamy
-            ? 0.34
-            : 0.25,
-      landing: feral
-        ? reason === 'scroll'
-          ? 0.1
-          : 0.085
-        : reason === 'scroll'
-          ? dreamy
-            ? 0.2
-            : 0.16
-          : dreamy
-            ? 0.17
-            : 0.12,
-      support,
     };
-    this.legs.forEach((l, i) => {
+    // Only the jumping spider hops between targets. All three return after scroll.
+    this.recovery =
+      reason === 'hunt'
+        ? { ...start, ...movement, anticipation: 0.055, flight: 0.16, landing: 0.085 }
+        : {
+            ...start,
+            ...this.profile.scroll,
+            reason,
+            goal: { ...to },
+            angle: this.angle,
+            edge: this.options.personality === 'feral' ? null : this.returnEdge(to),
+          };
+    this.legs.forEach((l) => {
       if (reason === 'scroll' && (l.contact || l.landing)) this.surfaceReleases++;
       l.contact = l.landing = undefined;
-      if (support?.leg === i) l.landing = support.contact;
+      if (reason === 'hunt' && movement.support?.leg === l) l.landing = movement.support.contact;
       l.stepping = false;
       l.lift = 0;
     });
@@ -760,21 +740,19 @@ export class Spider {
 
   /** Release an owned idle foot into the existing gait, without delaying input. */
   interruptIdle() {
-    const gesture = this.idleGesture;
-    if (gesture && gesture.leg >= 0) {
-      const leg = this.legs[gesture.leg]!;
-      if (leg.stepping) {
-        const home = gesture.home && this.contactPoint(gesture.home);
-        const landing = home
-          ? { point: home, contact: gesture.home }
-          : this.placement(this.bounded(this.idealFoot(leg), this.reachLimit * 0.86), leg);
-        Object.assign(leg.from, leg.foot);
-        Object.assign(leg.to, landing.point);
-        leg.landing = landing.contact;
-        leg.contact = undefined;
-        leg.duration = 0.09;
-        leg.progress = 0;
-      }
+    const foot = this.idleGesture?.foot;
+    if (foot?.leg.stepping) {
+      const leg = foot.leg;
+      const home = foot.home && this.contactPoint(foot.home);
+      const landing = home
+        ? { point: home, contact: foot.home }
+        : this.placement(this.bounded(this.idealFoot(leg), this.reachLimit * 0.86), leg);
+      Object.assign(leg.from, leg.foot);
+      Object.assign(leg.to, landing.point);
+      leg.landing = landing.contact;
+      leg.contact = undefined;
+      leg.duration = 0.09;
+      leg.progress = 0;
     }
     this.idleGesture = null;
     this.idleSway = this.idlePalps = 0;
@@ -816,55 +794,28 @@ export class Spider {
             0.28,
           )
         : 0;
-      const usesFoot = ['probe', 'groom', 'reposition', 'tend'].includes(action.kind);
-      const index = usesFoot ? (turn < 0 ? 0 : 4) : -1;
-      const leg = this.legs[Math.max(0, index)]!;
-      const from = { ...leg.foot };
-      const edge = this.placement(this.bounded(this.idealFoot(leg), this.reachLimit * 0.86), leg);
-      let to = edge.point;
-      let edgeContact = edge.contact;
-      if (action.kind === 'groom') {
-        to = this.toWorld({ x: leg.side * 15, y: -29 });
-        edgeContact = undefined;
-      } else if (action.kind === 'reposition') {
-        const landing = this.placement(
-          this.bounded(
-            { x: from.x + leg.side * 7 * this.scale, y: from.y - 5 * this.scale },
-            this.reachLimit * 0.86,
-          ),
-          leg,
-        );
-        to = landing.point;
-        edgeContact = landing.contact;
-      }
-      this.idleGesture = {
-        kind: action.kind,
-        leg: index,
-        from,
-        to: { ...to },
-        home: leg.contact && { ...leg.contact },
-        edge: edgeContact && { ...edgeContact },
-        angle: this.angle,
-        turn,
-      };
-      if ((action.kind === 'probe' || action.kind === 'tend') && !edgeContact) {
-        this.interruptIdle();
-        return;
-      }
-      if (usesFoot) {
+      this.idleGesture = { angle: this.angle, turn };
+      // Body-only actions leave all eight supports alone.
+      if (action.kind !== 'orient' && action.kind !== 'crouch' && action.kind !== 'sway') {
+        const leg = this.legs[turn < 0 ? 0 : 4]!;
+        const from = { ...leg.foot };
+        const reach =
+          action.kind === 'reposition'
+            ? { x: from.x + leg.side * 7 * this.scale, y: from.y - 5 * this.scale }
+            : this.idealFoot(leg);
+        const { point, contact } =
+          action.kind === 'groom'
+            ? { point: this.toWorld({ x: leg.side * 15, y: -29 }), contact: undefined }
+            : this.placement(this.bounded(reach, this.reachLimit * 0.86), leg);
+        if ((action.kind === 'probe' || action.kind === 'tend') && !contact)
+          return this.interruptIdle();
+        this.idleGesture.foot = { leg, from, to: point, home: leg.contact, edge: contact };
         leg.contact = leg.landing = undefined;
         leg.stepping = true;
         leg.lift = 0;
       }
     }
-    const gesture = this.idleGesture;
-    if (
-      (gesture.home && !this.contactPoint(gesture.home)) ||
-      (gesture.edge && !this.contactPoint(gesture.edge))
-    ) {
-      this.interruptIdle();
-      return;
-    }
+    const foot = this.idleGesture.foot;
     const p = action.elapsed / action.duration;
     const envelope = Math.sin(p * Math.PI) ** 2;
     this.idleSway = action.kind === 'sway' ? Math.sin(p * Math.PI * 2) * envelope * 0.045 : 0;
@@ -874,12 +825,12 @@ export class Spider {
         : action.kind === 'groom'
           ? Math.sin(p * Math.PI * 4) * envelope * 0.8
           : 0;
-    if (gesture.leg < 0) return;
-    const leg = this.legs[gesture.leg]!;
-    const home = (gesture.home && this.contactPoint(gesture.home)) || gesture.from;
-    const edge = (gesture.edge && this.contactPoint(gesture.edge)) || gesture.to;
+    if (!foot) return;
+    const { leg } = foot;
+    const home = (foot.home && this.contactPoint(foot.home)) || foot.from;
+    const edge = (foot.edge && this.contactPoint(foot.edge)) || foot.to;
     const reach = smooth(clamp(p / 0.32, 0, 1)) * (1 - smooth(clamp((p - 0.52) / 0.34, 0, 1)));
-    const endpoint = action.kind === 'groom' ? gesture.to : edge;
+    const endpoint = action.kind === 'groom' ? foot.to : edge;
     const reposition = action.kind === 'reposition';
     const t = reposition ? smooth(clamp(p / 0.85, 0, 1)) : reach;
     // A probe/tending toe briefly meets the safe edge, then lifts to withdraw.
@@ -903,7 +854,7 @@ export class Spider {
     leg.lift = lift * 0.7;
     if (p >= 0.86) {
       Object.assign(leg.foot, reposition ? endpoint : home);
-      leg.contact = reposition ? gesture.edge : gesture.home;
+      leg.contact = reposition ? foot.edge : foot.home;
       leg.stepping = false;
       leg.lift = 0;
       leg.rested = 0;
@@ -939,7 +890,7 @@ export class Spider {
     return { x: dx, y: dy };
   }
 
-  private surfaceHop(dx: number, dy: number): { to: Point; leg: number; contact: Contact } | null {
+  private surfaceHop(dx: number, dy: number): Hop | null {
     const remaining = Math.hypot(dx, dy);
     if (remaining < 70) return null;
     const vx = dx / remaining,
@@ -995,9 +946,9 @@ export class Spider {
           to.y > this.height - 115
         )
           continue;
-        let support: { to: Point; leg: number; contact: Contact } | null = null;
+        let support: Hop | null = null;
         let best = this.contactSearch * 1.6;
-        for (const [index, candidate] of this.legs.entries()) {
+        for (const candidate of this.legs) {
           const ideal = this.idealFoot(candidate);
           const future = { x: ideal.x + to.x - this.body.x, y: ideal.y + to.y - this.body.y };
           const normalDrift = (future.x - next.a.x) * -ty + (future.y - next.a.y) * tx;
@@ -1025,7 +976,7 @@ export class Spider {
           const drift = distance(future, point) + Math.abs(normalDrift);
           if (drift < best) {
             best = drift;
-            support = { to: supportedTo, leg: index, contact };
+            support = { to: supportedTo, leg: candidate, contact };
           }
         }
         if (!support) continue;
@@ -1036,27 +987,23 @@ export class Spider {
     return null;
   }
   private advanceRecovery(dt: number): void {
-    const r = this.recovery!;
-    if (r.reason === 'scroll') {
-      this.advanceScrollRecovery(dt);
-      return;
-    }
+    const r = this.recovery;
+    if (!r) return;
     r.elapsed += dt;
     const flight = clamp((r.elapsed - r.anticipation) / r.flight, 0, 1);
     const land = clamp((r.elapsed - r.anticipation - r.flight) / r.landing, 0, 1);
     const prepare = smooth(clamp(r.elapsed / r.anticipation, 0, 1));
+    if (r.reason === 'scroll') return this.advanceScrollRecovery(r, dt, prepare, flight, land);
     this.body.x = mix(r.from.x, r.to.x, smooth(flight));
     this.body.y = mix(r.from.y, r.to.y, smooth(flight));
     this.crouch =
       r.elapsed < r.anticipation ? prepare : flight < 1 ? 1 - flight * 0.55 : (1 - land) * 0.6;
-    const height =
-      this.options.personality === 'feral' ? 27 : this.options.personality === 'dreamy' ? 17 : 22;
-    this.hopHeight = Math.sin(flight * Math.PI) * height * this.scale;
+    this.hopHeight = Math.sin(flight * Math.PI) * 27 * this.scale;
     if (r.support && !r.support.released) {
       const point = this.contactPoint(r.support.contact, r.to);
       if (point) r.support.point = point;
       else {
-        this.legs[r.support.leg]!.landing = undefined;
+        r.support.leg.landing = undefined;
         r.support.released = true;
         this.surfaceReleases++;
       }
@@ -1064,7 +1011,7 @@ export class Spider {
     const support = r.support?.point;
     this.legs.forEach((l, i) => {
       const pose = this.idealFoot(l);
-      const ideal = r.support?.leg === i && support ? support : pose;
+      const ideal = r.support?.leg === l && support ? support : pose;
       const tucked = { x: (pose.x - this.body.x) * 0.48, y: (pose.y - this.body.y) * 0.48 };
       const fold = flight > 0 ? 1 : prepare;
       const local = { x: mix(r.feet[i]!.x, tucked.x, fold), y: mix(r.feet[i]!.y, tucked.y, fold) };
@@ -1084,21 +1031,23 @@ export class Spider {
       this.hopCooldown = 0.2;
       this.resetStance();
       if (r.support && support) {
-        const leg = this.legs[r.support.leg]!;
+        const leg = r.support.leg;
         for (const p of [leg.foot, leg.from, leg.to]) Object.assign(p, support);
         leg.contact = r.support.released ? undefined : r.support.contact;
         leg.released = !!r.support.released;
       }
     }
   }
-  private advanceScrollRecovery(dt: number): void {
-    const r = this.recovery!;
-    r.elapsed += dt;
-    const feral = this.options.personality === 'feral';
+  private advanceScrollRecovery(
+    r: Extract<Recovery, { reason: 'scroll' }>,
+    dt: number,
+    prepare: number,
+    flight: number,
+    land: number,
+  ): void {
+    const edge = r.edge;
+    const feral = !edge;
     const dreamy = this.options.personality === 'dreamy';
-    const prepare = smooth(clamp(r.elapsed / r.anticipation, 0, 1));
-    const flight = clamp((r.elapsed - r.anticipation) / r.flight, 0, 1);
-    const land = clamp((r.elapsed - r.anticipation - r.flight) / r.landing, 0, 1);
     // The landing follows motion at a bounded speed until contact begins, then holds.
     if (flight < 1) {
       const separation = distance(r.to, r.goal);
@@ -1115,7 +1064,6 @@ export class Spider {
       this.crouch = flight === 0 ? prepare : flight < 1 ? 1 - flight * 0.7 : (1 - land) * 0.8;
       this.silkAmount = 0;
     } else {
-      const edge = r.edge!;
       // A short offscreen hold is part of this single clock, never another entrance.
       const descent = smooth(clamp((flight - 0.09) / 0.91, 0, 1));
       const sway =
@@ -1228,23 +1176,27 @@ export class Spider {
     );
   }
 
-  update(dt: number, _time: number, target: Point, opts: SpiderOptions): void {
+  update(dt: number, target: Point, opts: SpiderOptions): void {
     // A suspended tab must never turn integration into an enormous leap.
     dt = clamp(Number.isFinite(dt) ? dt : 0, 0, 0.04);
     const wasInitialized = this.initialized;
     const wasQuiet = this.options.reducedMotion;
     const changedType = wasInitialized && this.options.personality !== opts.personality;
-    this.options = opts;
     const delta = opts.surfaceDelta ?? { x: 0, y: 0 };
-    const ids = opts.surfaces !== this.surfaceSnapshot ? this.contactIds : [];
-    const movingContact =
-      ids.length &&
-      opts.surfaces?.some((s) => {
-        const old = this.surfaceIndex.get(s.id);
+    let movingContact = false;
+    if (opts.surfaces !== this.indexedSurfaces) {
+      this.indexedSurfaces = opts.surfaces;
+      const next = new Map((opts.surfaces ?? []).map((s) => [s.id, s]));
+      movingContact = this.surfaceContacts.some(({ id }) => {
+        const old = this.surfaceIndex.get(id),
+          current = next.get(id);
         return (
-          old && ids.includes(s.id) && (distance(old.a, s.a) > 0.5 || distance(old.b, s.b) > 0.5)
+          old && current && (distance(old.a, current.a) > 0.5 || distance(old.b, current.b) > 0.5)
         );
       });
+      this.surfaceIndex = next;
+    }
+    this.options = opts;
     if (dt > 0) {
       this.scrollQuiet =
         Math.hypot(delta.x, delta.y) > 0.5 || opts.pageMoving || movingContact
@@ -1252,14 +1204,8 @@ export class Spider {
           : this.scrollQuiet + dt;
       if (!this.recovery && this.scrollQuiet >= 0.24) this.scrollRecoveryArmed = true;
     }
-    if (opts.surfaces !== this.surfaceSnapshot) {
-      this.surfaceSnapshot = opts.surfaces;
-      this.surfaceIndex = new Map((opts.surfaces ?? []).map((s) => [s.id, s]));
-    }
     const profile = this.profile;
-    const intensity = clamp(opts.intensity, 0, 1);
     const feral = opts.personality === 'feral';
-    const dreamy = opts.personality === 'dreamy';
     const previousDestination = { ...this.destination };
     this.destination.x = clamp(target.x, 35, Math.max(35, this.width - 35));
     this.destination.y = clamp(target.y, 45, Math.max(45, this.height - 45));
@@ -1271,7 +1217,7 @@ export class Spider {
             x: selector.rect.x + selector.rect.width / 2,
             y: selector.rect.y + selector.rect.height / 2,
           }
-        : (opts.grip?.point ?? opts.pointer ?? this.destination));
+        : (opts.grip?.point ?? this.destination));
     if (!this.initialized) {
       this.initialized = true;
       this.silkAnchor = this.destination.x;
@@ -1290,24 +1236,15 @@ export class Spider {
     if (changedType) {
       this.interruptIdle();
       this.idleScheduler.reset();
-      this.gripLeg = -1;
-      this.gripCaptured = false;
+      this.claw = null;
       this.recovery = null;
       this.hopHeight = this.crouch = this.silkAmount = 0;
       this.silkOrigin = null;
       Object.assign(this.body, this.safeLanding(this.body));
       this.resetStance();
     }
-    if (
-      delta.x ||
-      delta.y ||
-      !opts.idle ||
-      opts.grip ||
-      opts.selector ||
-      opts.pointer ||
-      opts.attention
-    )
-      this.interruptIdle();
+    const canIdle = !!opts.idle && !opts.grip && !opts.selector && !opts.attention;
+    if (delta.x || delta.y || !canIdle) this.interruptIdle();
     if (wasInitialized && this.needsRecovery(delta, opts.surfaces)) {
       this.recover(
         { x: this.body.x, y: clamp(this.body.y + Math.sign(delta.y) * 90, 120, this.height - 150) },
@@ -1317,90 +1254,45 @@ export class Spider {
       if (this.recovery) return;
     }
     // The rig is detached during a hop. Scrolling cannot drag its loose feet.
-    if (wasInitialized && !this.recovery) {
+    if (wasInitialized && !this.recovery && (delta.x || delta.y)) {
       const dx = Number.isFinite(delta.x) ? delta.x : 0;
       const dy = Number.isFinite(delta.y) ? delta.y : 0;
       if (dt > 0) {
         surfaceVX = clamp(dx / dt, -profile.speed, profile.speed);
         surfaceVY = clamp(dy / dt, -profile.speed, profile.speed);
       }
-      for (const leg of this.legs)
-        for (const p of [leg.foot, leg.from, leg.to]) {
-          if (
-            (p === leg.foot && (leg.contact || leg.landing)) ||
-            (p === leg.from && leg.landing) ||
-            (p === leg.to && leg.landing)
-          )
-            continue;
-          p.x += dx;
-          p.y += dy;
-        }
-      this.gripFrom.x += dx;
-      this.gripFrom.y += dy;
+      const shift = (p: Point) => {
+        p.x += dx;
+        p.y += dy;
+      };
+      for (const leg of this.legs) {
+        if (leg.landing) continue;
+        if (!leg.contact) shift(leg.foot);
+        shift(leg.from);
+        shift(leg.to);
+      }
+      if (this.claw) shift(this.claw.from);
     }
     if (!this.recovery) this.followSurfaces();
+    const foot = this.idleGesture?.foot;
     if (
-      this.idleGesture &&
-      ((this.idleGesture.home && !this.contactPoint(this.idleGesture.home)) ||
-        (this.idleGesture.edge && !this.contactPoint(this.idleGesture.edge)))
+      (foot?.home && !this.contactPoint(foot.home)) ||
+      (foot?.edge && !this.contactPoint(foot.edge))
     )
       this.interruptIdle();
     if (opts.grip && !this.withinReach(opts.grip.point)) {
       // A page may move a committed fragment offscreen. Release; never scale bones to it.
       this.options = { ...opts, grip: undefined };
       opts = this.options;
-      this.gripLeg = -1;
-      this.gripCaptured = false;
+      this.claw = null;
     }
-    // A captured point is already in current viewport coordinates, including any scroll.
-    if (!opts.grip && this.gripLeg >= 0) {
-      // Cancellation and zero-dt geometry refresh can release a prepared claw.
-      this.legs[this.gripLeg]!.rested = 4;
-      this.gripLeg = -1;
-      this.gripCaptured = false;
-      this.gripReach = 0;
+    if (this.claw && !opts.grip) {
+      this.claw.leg.rested = 4;
+      this.claw = null;
     }
-    if (this.gripCaptured && this.gripLeg >= 0 && opts.grip) {
-      Object.assign(this.legs[this.gripLeg]!.foot, opts.grip.point);
-    }
+    if (this.claw?.progress === 1 && opts.grip) Object.assign(this.claw.leg.foot, opts.grip.point);
     this.age += dt;
-    if (opts.reducedMotion) {
-      this.interruptIdle();
-      // Quiet geometry can follow the surface, but has no integration or contact animation.
-      const quietDX = this.destination.x - this.body.x;
-      const quietDY = this.destination.y - this.body.y;
-      Object.assign(this.body, this.destination);
-      this.velocity.x = this.velocity.y = this.angle = this.headAngle = 0;
-      this.suspension = this.crouch = this.alert = this.silkAmount = 0;
-      this.recovery = null;
-      this.silkOrigin = null;
-      this.look.x = this.look.y = 0;
-      this.gripLeg = -1;
-      this.weightShift = { x: 0, y: 0 };
-      this.lean = { x: 0, y: 0 };
-      this.gripCaptured = false;
-      this.holding = false;
-      this.burstAge = 0;
-      for (const leg of this.legs) {
-        leg.contact = leg.landing = undefined;
-        if (!wasInitialized || !wasQuiet) {
-          const pose = this.idealFoot(leg);
-          Object.assign(leg.foot, pose);
-          Object.assign(leg.from, pose);
-          Object.assign(leg.to, pose);
-        } else {
-          // Preserve prior surface movement across quiet RAFs; resize may move the whole pose.
-          for (const point of [leg.foot, leg.from, leg.to]) {
-            point.x += quietDX;
-            point.y += quietDY;
-          }
-        }
-        leg.stepping = false;
-        leg.lift = 0;
-      }
-      if (this.legs.some((l) => !this.withinReach(l.foot))) this.resetStance();
-      return;
-    }
+    if (opts.reducedMotion) return this.standStill(wasInitialized && wasQuiet);
     // Paused geometry refreshes must not schedule a step or advance any pose state.
     if (dt === 0) {
       if (!this.recovery && this.legs.some((l) => !this.withinReach(l.foot)))
@@ -1450,17 +1342,9 @@ export class Spider {
       }
     } else this.holding = false;
 
-    const crossing =
-      feral && !entering && !opts.grip && this.hopCooldown === 0 ? this.surfaceHop(dx, dy) : null;
-    if (
-      crossing ||
-      (feral &&
-        !opts.surfaces?.length &&
-        !entering &&
-        !opts.grip &&
-        remaining > 175 &&
-        this.hopCooldown === 0)
-    ) {
+    const canHop = feral && !entering && !opts.grip && this.hopCooldown === 0;
+    const crossing = canHop ? this.surfaceHop(dx, dy) : null;
+    if (canHop && (crossing || (!opts.surfaces?.length && remaining > 175))) {
       const travel = Math.min(155 * this.scale, remaining - 60);
       this.recover(
         crossing?.to ?? {
@@ -1468,27 +1352,91 @@ export class Spider {
           y: this.body.y + (dy / remaining) * travel,
         },
         false,
-        'hunt',
-        crossing ?? undefined,
+        { reason: 'hunt', support: crossing },
       );
       this.advanceRecovery(dt);
       return;
     }
+    this.moveBody(dt, dx, dy, remaining, entering);
+    const walkingVX = this.velocity.x - surfaceVX;
+    const walkingVY = this.velocity.y - surfaceVY;
+    const speed = Math.hypot(walkingVX, walkingVY);
+
+    this.advanceIdle(
+      dt,
+      canIdle &&
+        !entering &&
+        !opts.descending &&
+        remaining < 1 &&
+        speed < 1 &&
+        (!!this.idleGesture || this.legs.every((leg) => !leg.stepping && !leg.released)),
+    );
+    const turnStep = this.orient(dt, lookAt, walkingVX, walkingVY, speed);
+    this.advanceFeet(dt, entering);
+    if (!entering && !opts.descending)
+      this.scheduleStep(
+        dt,
+        walkingVX,
+        walkingVY,
+        speed,
+        turnStep / dt,
+        !!opts.idle && speed < 1 && remaining < 1,
+      );
+    this.balance(dt);
+  }
+
+  private standStill(keepPose: boolean) {
+    this.interruptIdle();
+    // Quiet geometry can follow the surface, but has no integration or contact animation.
+    const quietDX = this.destination.x - this.body.x;
+    const quietDY = this.destination.y - this.body.y;
+    Object.assign(this.body, this.destination);
+    this.velocity.x = this.velocity.y = this.angle = this.headAngle = 0;
+    this.suspension = this.crouch = this.alert = this.silkAmount = 0;
+    this.recovery = null;
+    this.silkOrigin = null;
+    this.look.x = this.look.y = 0;
+    this.claw = null;
+    this.weightShift = { x: 0, y: 0 };
+    this.lean = { x: 0, y: 0 };
+    this.holding = false;
+    this.burstAge = 0;
+    for (const leg of this.legs) {
+      leg.contact = leg.landing = undefined;
+      if (!keepPose) {
+        const pose = this.idealFoot(leg);
+        Object.assign(leg.foot, pose);
+        Object.assign(leg.from, pose);
+        Object.assign(leg.to, pose);
+      } else {
+        // Preserve prior surface movement across quiet RAFs; resize may move the whole pose.
+        for (const point of [leg.foot, leg.from, leg.to]) {
+          point.x += quietDX;
+          point.y += quietDY;
+        }
+      }
+      leg.stepping = false;
+      leg.lift = 0;
+    }
+    if (this.legs.some((l) => !this.withinReach(l.foot))) this.resetStance();
+  }
+
+  private moveBody(dt: number, dx: number, dy: number, remaining: number, entering: boolean) {
+    const opts = this.options,
+      profile = this.profile;
+    const intensity = clamp(opts.intensity, 0, 1);
     const investigating = opts.selector?.phase === 'scan';
-    const preparing = opts.selector?.phase === 'prepare';
-    const settling = opts.selector?.phase === 'settle';
-    const attackProgress = opts.selector?.progress ?? 0;
-    const urgency = opts.pursuing
-      ? 0.5 + clamp((opts.pursuitSpeed ?? 900) / 900, 0, 1) * 0.62
-      : investigating
-        ? 0.72
-        : 1;
+    const urgency =
+      opts.pursuitSpeed !== undefined
+        ? 0.5 + clamp(opts.pursuitSpeed / 900, 0, 1) * 0.62
+        : investigating
+          ? 0.72
+          : 1;
     const maxSpeed = profile.speed * (0.84 + intensity * 0.24) * urgency;
-    const approach = dreamy ? 5 : feral ? 17 : 10;
     let wantedSpeed = Math.min(
       maxSpeed,
       Math.sqrt(2 * profile.braking * remaining),
-      remaining * approach,
+      remaining * profile.approach,
     );
     if (this.holding) wantedSpeed = 0;
     if (entering) wantedSpeed = Math.min(wantedSpeed, 700);
@@ -1537,37 +1485,21 @@ export class Spider {
     this.body.x += moveX * travel;
     this.body.y += moveY * travel;
     const poseMix = 1 - Math.exp(-dt * 10);
-    this.lean.x = mix(
-      this.lean.x,
-      clamp((this.velocity.x - previousVelocity.x) / dt / profile.acceleration, -1, 1) *
-        3 *
-        this.scale,
-      poseMix,
-    );
-    this.lean.y = mix(
-      this.lean.y,
-      clamp((this.velocity.y - previousVelocity.y) / dt / profile.acceleration, -1, 1) *
-        3 *
-        this.scale,
-      poseMix,
-    );
-    const walkingVX = this.velocity.x - surfaceVX;
-    const walkingVY = this.velocity.y - surfaceVY;
-    const speed = Math.hypot(walkingVX, walkingVY);
+    for (const axis of ['x', 'y'] as const) {
+      const change = (this.velocity[axis] - previousVelocity[axis]) / dt / profile.acceleration;
+      this.lean[axis] = mix(this.lean[axis], clamp(change, -1, 1) * 3 * this.scale, poseMix);
+    }
+  }
 
-    this.advanceIdle(
-      dt,
-      !!opts.idle &&
-        !entering &&
-        !opts.descending &&
-        !opts.grip &&
-        !opts.selector &&
-        !opts.pointer &&
-        !opts.attention &&
-        remaining < 1 &&
-        speed < 1 &&
-        (!!this.idleGesture || this.legs.every((leg) => !leg.stepping && !leg.released)),
-    );
+  private orient(dt: number, lookAt: Point, walkingVX: number, walkingVY: number, speed: number) {
+    const { personality, selector } = this.options;
+    const feral = personality === 'feral',
+      dreamy = personality === 'dreamy';
+    const profile = this.profile;
+    const investigating = selector?.phase === 'scan',
+      preparing = selector?.phase === 'prepare',
+      settling = selector?.phase === 'settle';
+    const attackProgress = selector?.progress ?? 0;
     const idle = this.idleScheduler.action;
     const idleProgress = idle ? idle.elapsed / idle.duration : 0;
     const idleEnvelope = Math.sin(idleProgress * Math.PI) ** 2;
@@ -1594,14 +1526,12 @@ export class Spider {
               (1 - smooth(clamp((idleProgress - 0.62) / 0.38, 0, 1)))
           : heading;
     const turn = angleDelta(travelHeading, this.angle);
+    const rate = idle && !feral ? 0.25 : profile.turnRate;
+    const response = idle ? (feral ? 25 : 2) : profile.turnResponse;
     const turnStep = clamp(
-      turn *
-        (1 -
-          Math.exp(
-            -dt * (idle ? (feral ? 25 : 2) : profile.turnResponse) * (investigating ? 0.45 : 1),
-          )),
-      -(idle && !feral ? 0.25 : profile.turnRate) * dt,
-      (idle && !feral ? 0.25 : profile.turnRate) * dt,
+      turn * (1 - Math.exp(-dt * response * (investigating ? 0.45 : 1))),
+      -rate * dt,
+      rate * dt,
     );
     this.angle = angleDelta(this.angle + turnStep, 0);
     const localLookX =
@@ -1635,47 +1565,38 @@ export class Spider {
               : this.alert * 0.25;
     this.crouch = mix(this.crouch, compression, 1 - Math.exp(-dt * (feral ? 24 : 8)));
 
-    // Keep a grip on its original limb until release, even across a sharp body pivot.
-    const contactLocalX = opts.grip
-      ? (opts.grip.point.x - this.body.x) * Math.cos(this.angle) +
-        (opts.grip.point.y - this.body.y) * Math.sin(this.angle)
-      : 0;
-    let nextGrip = opts.grip ? (this.gripLeg >= 0 ? this.gripLeg : contactLocalX < 0 ? 0 : 4) : -1;
-    if (nextGrip >= 0 && nextGrip !== this.gripLeg) {
-      const supports = this.legs.filter((leg, i) => i !== nextGrip && !leg.stepping);
-      if (
-        supports.length < 4 ||
-        supports.filter((leg) => leg.side === this.legs[nextGrip]!.side).length < 2
-      )
-        nextGrip = -1;
+    return turnStep;
+  }
+
+  private advanceFeet(dt: number, entering: boolean) {
+    const opts = this.options,
+      profile = this.profile;
+    // The same front leg holds a bite through a pivot. Wait for enough support.
+    if (opts.grip && !this.claw) {
+      const localX =
+        (opts.grip.point.x - this.body.x) * Math.cos(this.angle) +
+        (opts.grip.point.y - this.body.y) * Math.sin(this.angle);
+      const leg = this.legs[localX < 0 ? 0 : 4]!;
+      const planted = this.legs.filter((l) => l !== leg && !l.stepping);
+      if (planted.length >= 4 && planted.filter((l) => l.side === leg.side).length >= 2)
+        this.claw = { leg, from: { ...leg.foot }, progress: 0 };
     }
-    if (this.gripLeg !== nextGrip) {
-      if (this.gripLeg >= 0) this.legs[this.gripLeg]!.rested = 4;
-      this.gripCaptured = false;
-      this.gripReach = 0;
-      if (nextGrip >= 0) Object.assign(this.gripFrom, this.legs[nextGrip]!.foot);
-    }
-    this.gripLeg = nextGrip;
-    let movingFeet = this.legs.filter((leg) => leg.stepping).length;
-    for (let i = 0; i < this.legs.length; i++) {
-      const leg = this.legs[i]!;
+    for (const leg of this.legs) {
       leg.rested += dt;
-      if (i === this.idleGesture?.leg) continue;
-      if (i === this.gripLeg && opts.grip) {
+      if (leg === this.idleGesture?.foot?.leg) continue;
+      const claw = this.claw;
+      if (claw?.leg === leg && opts.grip) {
         leg.contact = leg.landing = undefined;
-        if (leg.stepping) movingFeet--;
         leg.stepping = false;
         leg.lift = 0;
-        this.gripReach = Math.min(1, this.gripReach + dt / (feral ? 0.075 : dreamy ? 0.22 : 0.12));
-        if (this.gripCaptured || this.gripReach === 1) {
-          Object.assign(leg.foot, opts.grip.point);
-          this.gripCaptured = true;
-        } else {
-          const reach = smooth(this.gripReach);
-          leg.foot.x = mix(this.gripFrom.x, opts.grip.point.x, reach);
+        claw.progress = Math.min(1, claw.progress + dt / profile.gripTime);
+        if (claw.progress === 1) Object.assign(leg.foot, opts.grip.point);
+        else {
+          const reach = smooth(claw.progress);
+          leg.foot.x = mix(claw.from.x, opts.grip.point.x, reach);
           leg.foot.y =
-            mix(this.gripFrom.y, opts.grip.point.y, reach) -
-            Math.sin(this.gripReach * Math.PI) ** 2 * 6 * this.scale;
+            mix(claw.from.y, opts.grip.point.y, reach) -
+            Math.sin(claw.progress * Math.PI) ** 2 * 6 * this.scale;
         }
         continue;
       }
@@ -1718,120 +1639,124 @@ export class Spider {
           leg.stepping = false;
           leg.rested = 0;
           leg.lift = 0;
-          movingFeet--;
         }
       }
     }
+  }
 
-    if (!entering && !opts.descending) {
-      const idleRest = !!opts.idle && speed < 1 && remaining < 1;
-      const budget = this.gripLeg >= 0 ? 3 : idleRest ? 1 : 4;
-      const pace = clamp(speed / profile.speed, 0, 1);
-      const stride = profile.stepDrift * this.scale * mix(0.55, 1, pace);
-      const stepTime = clamp((stride * 1.4) / Math.max(1, speed), 0.055, profile.stepTime);
-      const turning = turnStep / dt;
-      this.stepCooldown = Math.max(0, this.stepCooldown - dt);
-      while (movingFeet < budget && this.stepCooldown === 0) {
-        let next = -1;
-        let best = -Infinity;
-        for (let i = 0; i < this.legs.length; i++) {
-          const leg = this.legs[i]!;
-          if (
-            i === this.gripLeg ||
-            leg.stepping ||
-            this.idleGesture ||
-            leg.rested <= profile.stepRest
-          )
-            continue;
-          // Compare against the same reachable pose used for landing, or short rigs
-          // can endlessly re-step toward a rest position just beyond that limit.
-          const rest = this.bounded(leg.ideal, this.reachLimit * 0.86);
-          const drift = distance(leg.foot, rest);
-          const trail =
-            ((rest.x - leg.foot.x) * walkingVX + (rest.y - leg.foot.y) * walkingVY) /
-            Math.max(1, speed);
-          const reach = distance(leg.foot, this.body) / this.reachLimit;
-          const lateral =
-            Math.abs((rest.x - leg.foot.x) * walkingVY - (rest.y - leg.foot.y) * walkingVX) /
-            Math.max(1, speed);
-          const exhaustingReach =
-            reach > 0.88 &&
-            (this.body.x - leg.foot.x) * walkingVX + (this.body.y - leg.foot.y) * walkingVY > 0;
-          const needsStep =
-            trail > stride ||
-            lateral > stride * 1.5 ||
-            (reach > 0.88 && trail > 0) ||
-            exhaustingReach;
-          const contactComfort = leg.contact ? this.contactSearch + 6 * this.scale : 5 * this.scale;
-          const placement =
-            !leg.contact && !leg.released && speed < 12
-              ? this.placement(this.bounded(leg.ideal, this.reachLimit * 0.86), leg)
-              : null;
-          const adjustment =
-            speed < 12 && leg.rested > 0.15 && (drift > contactComfort || !!placement?.contact);
-          if (!needsStep && !adjustment && !leg.released) continue;
-          // Adjacent ipsilateral feet never swing together; each side retains two supports.
-          const unavailable = this.legs.filter(
-            (other, index) => other.side === leg.side && (other.stepping || index === this.gripLeg),
-          );
-          if (
-            unavailable.length >= 2 ||
-            unavailable.some((other) => other.stepping && Math.abs(other.row - leg.row) === 1)
-          )
-            continue;
-          const opposite = this.lastStep >= 0 && this.legs[this.lastStep]!.side !== leg.side;
-          // Alternating diagonal contacts supply rhythm without locking every limb in phase.
-          const diagonal = (leg.row + (leg.side > 0 ? 1 : 0)) % 2 === this.gaitStep % 2;
-          const score =
-            Math.max(trail, drift * 0.7) +
-            Math.max(0, reach - 0.82) * 500 +
-            Math.min(leg.rested, 3) * 2 +
-            (opposite ? 9 : 0) +
-            (diagonal ? 6 : 0);
-          if (score > best) {
-            next = i;
-            best = score;
-          }
-        }
-        if (next < 0) break;
-        const leg = this.legs[next]!;
-        Object.assign(leg.from, leg.foot);
-        // Front feet catch the path, middle feet redirect, rear feet keep a longer push-off.
-        const lead = stepTime * (1.5 - leg.row * 0.15);
-        const rotation = clamp(turning * lead, -0.35, 0.35);
-        const localX = leg.ideal.x - this.body.x,
-          localY = leg.ideal.y - this.body.y;
-        const outside = clamp(1 - leg.side * turning * 0.09, 0.55, 1.45);
-        leg.to.x =
-          this.body.x +
-          localX * Math.cos(rotation) -
-          localY * Math.sin(rotation) +
-          walkingVX * lead * outside;
-        leg.to.y =
-          this.body.y +
-          localX * Math.sin(rotation) +
-          localY * Math.cos(rotation) +
-          walkingVY * lead * outside;
-        Object.assign(leg.to, this.bounded(leg.to, this.reachLimit * 0.86));
-        const landing = this.placement(leg.to, leg);
-        Object.assign(leg.to, landing.point);
-        leg.landing = landing.contact;
-        leg.contact = undefined;
-        leg.released = false;
-        leg.duration = stepTime;
-        if (landing.contact && pace < 0.4) {
-          // Deliberate reaches/probes are still scheduled by the support gait.
-          leg.duration *= dreamy ? 1.2 : feral ? 1 : 1.12;
-          if (leg.row === 0) this.pageMovement = dreamy ? 'reach' : feral ? 'traverse' : 'probe';
-        }
-        leg.progress = 0;
-        leg.stepping = true;
-        this.lastStep = next;
-        this.gaitStep++;
-        this.stepCooldown = leg.duration / 8;
-        movingFeet++;
+  // A new step always starts a cooldown. Select one eligible foot per frame.
+  private scheduleStep(
+    dt: number,
+    walkingVX: number,
+    walkingVY: number,
+    speed: number,
+    turning: number,
+    idleRest: boolean,
+  ) {
+    this.stepCooldown = Math.max(0, this.stepCooldown - dt);
+    if (this.idleGesture || this.stepCooldown > 0) return;
+    const budget = this.claw ? 3 : idleRest ? 1 : 4;
+    if (this.legs.filter((l) => l.stepping).length >= budget) return;
+    const profile = this.profile;
+    const pace = clamp(speed / profile.speed, 0, 1);
+    const stride = profile.stepDrift * this.scale * mix(0.55, 1, pace);
+    const stepTime = clamp((stride * 1.4) / Math.max(1, speed), 0.055, profile.stepTime);
+    let next: Leg | null = null;
+    let best = -Infinity;
+    for (const leg of this.legs) {
+      if (leg === this.claw?.leg || leg.stepping || leg.rested <= profile.stepRest) continue;
+      // Compare against the same reachable pose used for landing, or short rigs
+      // can endlessly re-step toward a rest position just beyond that limit.
+      const rest = this.bounded(leg.ideal, this.reachLimit * 0.86);
+      const drift = distance(leg.foot, rest);
+      const trail =
+        ((rest.x - leg.foot.x) * walkingVX + (rest.y - leg.foot.y) * walkingVY) /
+        Math.max(1, speed);
+      const reach = distance(leg.foot, this.body) / this.reachLimit;
+      const lateral =
+        Math.abs((rest.x - leg.foot.x) * walkingVY - (rest.y - leg.foot.y) * walkingVX) /
+        Math.max(1, speed);
+      const exhaustingReach =
+        reach > 0.88 &&
+        (this.body.x - leg.foot.x) * walkingVX + (this.body.y - leg.foot.y) * walkingVY > 0;
+      const needsStep =
+        trail > stride || lateral > stride * 1.5 || (reach > 0.88 && trail > 0) || exhaustingReach;
+      const contactComfort = leg.contact ? this.contactSearch + 6 * this.scale : 5 * this.scale;
+      const placement =
+        !leg.contact && !leg.released && speed < 12 ? this.placement(rest, leg) : null;
+      const adjustment =
+        speed < 12 && leg.rested > 0.15 && (drift > contactComfort || !!placement?.contact);
+      if (!needsStep && !adjustment && !leg.released) continue;
+      // Adjacent ipsilateral feet never swing together; each side retains two supports.
+      const unavailable = this.legs.filter(
+        (other) => other.side === leg.side && (other.stepping || other === this.claw?.leg),
+      );
+      if (
+        unavailable.length >= 2 ||
+        unavailable.some((other) => other.stepping && Math.abs(other.row - leg.row) === 1)
+      )
+        continue;
+      const opposite = this.lastSide === -leg.side;
+      // Alternating diagonal contacts supply rhythm without locking every limb in phase.
+      const diagonal = (leg.row + (leg.side > 0 ? 1 : 0)) % 2 === this.gaitStep % 2;
+      const score =
+        Math.max(trail, drift * 0.7) +
+        Math.max(0, reach - 0.82) * 500 +
+        Math.min(leg.rested, 3) * 2 +
+        (opposite ? 9 : 0) +
+        (diagonal ? 6 : 0);
+      if (score > best) {
+        next = leg;
+        best = score;
       }
     }
+    if (!next) return;
+    const leg = next;
+    Object.assign(leg.from, leg.foot);
+    // Front feet catch the path, middle feet redirect, rear feet keep a longer push-off.
+    const lead = stepTime * (1.5 - leg.row * 0.15);
+    const rotation = clamp(turning * lead, -0.35, 0.35);
+    const localX = leg.ideal.x - this.body.x,
+      localY = leg.ideal.y - this.body.y;
+    const outside = clamp(1 - leg.side * turning * 0.09, 0.55, 1.45);
+    leg.to.x =
+      this.body.x +
+      localX * Math.cos(rotation) -
+      localY * Math.sin(rotation) +
+      walkingVX * lead * outside;
+    leg.to.y =
+      this.body.y +
+      localX * Math.sin(rotation) +
+      localY * Math.cos(rotation) +
+      walkingVY * lead * outside;
+    Object.assign(leg.to, this.bounded(leg.to, this.reachLimit * 0.86));
+    const landing = this.placement(leg.to, leg);
+    Object.assign(leg.to, landing.point);
+    leg.landing = landing.contact;
+    leg.contact = undefined;
+    leg.released = false;
+    leg.duration = stepTime;
+    if (landing.contact && pace < 0.4) {
+      const dreamy = this.options.personality === 'dreamy',
+        feral = this.options.personality === 'feral';
+      // Deliberate reaches/probes are still scheduled by the support gait.
+      leg.duration *= dreamy ? 1.2 : feral ? 1 : 1.12;
+      if (leg.row === 0) this.pageMovement = dreamy ? 'reach' : feral ? 'traverse' : 'probe';
+    }
+    leg.progress = 0;
+    leg.stepping = true;
+    this.lastSide = leg.side;
+    this.gaitStep++;
+    this.stepCooldown = leg.duration / 8;
+  }
+
+  private balance(dt: number) {
+    const profile = this.profile,
+      feral = this.options.personality === 'feral',
+      dreamy = this.options.personality === 'dreamy';
+    let liftLoad = 0,
+      contacts = 0;
+    const support = { x: 0, y: 0 };
     for (const leg of this.legs) {
       if (!this.withinReach(leg.foot)) {
         // Surface displacement or silk arrival can invalidate a contact independently
@@ -1847,28 +1772,22 @@ export class Spider {
         leg.lift = 0.1;
         leg.rested = 0;
       }
-    }
-    let liftLoad = 0;
-    const support = { x: 0, y: 0 };
-    let contacts = 0;
-    for (const [i, leg] of this.legs.entries()) {
       liftLoad += leg.lift;
-      if (!leg.stepping && i !== this.gripLeg) {
+      if (!leg.stepping && leg !== this.claw?.leg) {
         support.x += leg.foot.x - this.body.x;
         support.y += leg.foot.y - this.body.y;
         contacts++;
       }
     }
-    this.weightShift.x = mix(
-      this.weightShift.x,
-      clamp((support.x / Math.max(1, contacts)) * 0.08, -3 * this.scale, 3 * this.scale),
-      poseMix,
-    );
-    this.weightShift.y = mix(
-      this.weightShift.y,
-      clamp((support.y / Math.max(1, contacts)) * 0.08, -3 * this.scale, 3 * this.scale),
-      poseMix,
-    );
+    const poseMix = 1 - Math.exp(-dt * 10);
+    for (const axis of ['x', 'y'] as const) {
+      const load = (support[axis] / Math.max(1, contacts)) * 0.08;
+      this.weightShift[axis] = mix(
+        this.weightShift[axis],
+        clamp(load, -3 * this.scale, 3 * this.scale),
+        poseMix,
+      );
+    }
     this.suspension = mix(
       this.suspension,
       liftLoad * (feral ? 1.1 : dreamy ? 0.35 : 0.7),
@@ -1916,8 +1835,8 @@ export class Spider {
     }
     this.renderSelector();
     const idle = this.idleScheduler.action;
-    if (idle?.kind === 'tend' && this.idleGesture?.edge) {
-      const anchor = this.contactPoint(this.idleGesture.edge);
+    if (idle?.kind === 'tend' && this.idleGesture?.foot?.edge) {
+      const anchor = this.contactPoint(this.idleGesture.foot.edge);
       if (anchor) {
         const spinneret = this.toWorld({ x: 0, y: 34 });
         ctx.globalAlpha = Math.sin((idle.elapsed / idle.duration) * Math.PI) ** 2 * 0.6;
@@ -1938,9 +1857,8 @@ export class Spider {
     const offset = this.bodyOffset();
     const torsoCos = Math.cos(this.angle);
     const torsoSin = Math.sin(this.angle);
-    for (let i = 0; i < this.legs.length; i++) {
-      const leg = this.legs[i]!;
-      const gripping = i === this.gripLeg;
+    for (const leg of this.legs) {
+      const gripping = leg === this.claw?.leg;
       const localHipX = leg.side * (leg.row === 0 ? 7 : 5) * s;
       const localHipY = (-10 + leg.row * 7) * profile.torso * s;
       leg.hip.x =
@@ -1987,9 +1905,8 @@ export class Spider {
     // Opaque local edging preserves the thin colored cores even on white or busy pages.
     // Light comes from short active struts and pin joints, never a full-rig blur.
     for (let pass = 0; pass < 2; pass++) {
-      for (let i = 0; i < this.legs.length; i++) {
-        const leg = this.legs[i]!;
-        const gripping = i === this.gripLeg;
+      for (const leg of this.legs) {
+        const gripping = leg === this.claw?.leg;
         const active = gripping || leg.stepping || (!!this.options.selector && leg.row === 0);
         const color = gripping ? this.options.grip!.color : leg.color;
         ctx.strokeStyle = pass === 0 ? '#060c1a' : color;
@@ -2219,9 +2136,9 @@ export class Spider {
     this.dot(0, -7, 0.55);
     ctx.restore();
     ctx.restore();
-    if (this.options.grip && this.gripLeg >= 0) {
+    if (this.options.grip && this.claw) {
       const grip = this.options.grip;
-      const foot = this.legs[this.gripLeg]!.foot;
+      const foot = this.claw.leg.foot;
       const contact = clamp(1 - distance(foot, grip.point) / 35, 0, 1);
       ctx.strokeStyle = grip.color;
       ctx.lineWidth = 1;
@@ -2235,7 +2152,6 @@ export class Spider {
       ctx.stroke();
       ctx.globalAlpha = 1;
     }
-    this.canvas.dataset.rig = JSON.stringify(this.diagnostics);
   }
 
   private bodyOffset(): number {

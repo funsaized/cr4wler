@@ -1,11 +1,12 @@
 /** Real MV3 integration. Never changes policy or manifest permissions. */
+import { openControls } from './inspect-extension.mjs';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import { mkdtemp, rm, mkdir, writeFile } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { serve } from './serve.mjs';
+import { serve, serverOrigin } from './serve.mjs';
 import { preparePointerSession, runPointerSession } from './pointer-session.mjs';
 import { captureHeroSession } from './hero-session.mjs';
 import { captureMaterialSessions } from './material-session.mjs';
@@ -13,6 +14,7 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 const profile = await mkdtemp(join(tmpdir(), 'cr4wler-extension-'));
 const server = await serve();
+const base = serverOrigin(server);
 const dir = 'artifacts/extension-evidence';
 await mkdir(dir, { recursive: true });
 let context, fixturePage, fixtureVideo, currentTheme;
@@ -39,7 +41,6 @@ try {
   });
   const cdp = await context.browser().newBrowserCDPSession();
   const { id } = await cdp.send('Extensions.loadUnpacked', { path: resolve('dist') });
-  const worker = context.serviceWorkers()[0] ?? (await context.waitForEvent('serviceworker'));
   for (const page of context.pages()) await page.close();
   for (const theme of ['light', 'night']) {
     currentTheme = theme;
@@ -47,7 +48,7 @@ try {
     fixturePage = page;
     fixtureVideo = page.video();
     await page.goto(
-      `http://127.0.0.1:4173/reference.html?autostart=off${theme === 'night' ? '&theme=night' : ''}`,
+      `${base}/reference.html?autostart=off${theme === 'night' ? '&theme=night' : ''}`,
     );
     await page.evaluate(() => document.querySelector('#reference-volume-8').scrollIntoView());
     await page.bringToFront();
@@ -59,27 +60,13 @@ try {
     page.on('request', (r) => requests.push(r.url()));
     await page.evaluate(() => {
       globalThis.siteActions = { click: 0, input: 0, change: 0, submit: 0 };
-      for (const event of Object.keys(siteActions))
-        document.querySelector('main').addEventListener(event, () => siteActions[event]++, true);
+      for (const event of Object.keys(globalThis.siteActions))
+        document
+          .querySelector('main')
+          .addEventListener(event, () => globalThis.siteActions[event]++, true);
     });
     await preparePointerSession(page, { surface: 'Installed extension' });
-    const denied = await worker.evaluate(async () => {
-      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      try {
-        await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['content.js'] });
-        return false;
-      } catch {
-        return true;
-      }
-    });
-    assert.equal(denied, true, 'activeTab requires a toolbar gesture on each new tab');
-    const target = (
-      await cdp.send('Target.getTargets', { filter: [{ type: 'tab' }] })
-    ).targetInfos.find((t) => t.type === 'tab' && t.url === originalURL);
-    await cdp.send('Extensions.triggerAction', { id, targetId: target.targetId });
-    const popup = await context.newPage();
-    await page.bringToFront();
-    await popup.goto(`chrome-extension://${id}/popup.html`);
+    const popup = await openControls(page, cdp, id);
     const controls = {
       setPersonality: async (value) => popup.locator(`[data-personality="${value}"]`).click(),
       setFollow: async (value) => popup.locator('#follow-mouse').setChecked(value),
@@ -91,7 +78,7 @@ try {
     assert.equal(page.url(), originalURL);
     assert.deepEqual(requests, []);
     assert.deepEqual(errors, []);
-    assert.deepEqual(await page.evaluate(() => siteActions), {
+    assert.deepEqual(await page.evaluate(() => globalThis.siteActions), {
       click: 0,
       input: 0,
       change: 0,
@@ -110,13 +97,14 @@ try {
     await popup.close();
   }
   evidence.hero = await captureHeroSession({
+    base,
     context,
     cdp,
     id,
     dir,
     sourceCommit: evidence.sourceCommit,
   });
-  evidence.materials = await captureMaterialSessions({ context, cdp, id, worker, dir });
+  evidence.materials = await captureMaterialSessions({ base, context, cdp, id, dir });
   evidence.browser = context.browser().version();
   evidence.viewport = { width: 1440, height: 1000 };
   evidence.passed = true;

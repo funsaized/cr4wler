@@ -1,15 +1,16 @@
 import { copy, dockCopy, spiderTypes } from './vocabulary';
-import { createActivityVoice, paintCopy } from './messaging';
+import { createActivityVoice } from './messaging';
 import { Spider, type Point, type SpiderOptions } from './spider';
 import {
   scanTargets,
   targetAtPoint,
-  targetIdentity,
-  eligible,
+  sameTarget,
+  inViewport,
   fresh,
   valid,
   focusText,
   targetRect,
+  visibleTextStyle,
   materialEligible,
   type Target,
 } from './targets';
@@ -18,7 +19,15 @@ import { RuntimeQuality } from './runtime-quality';
 import { PageSurfaces } from './surfaces';
 import { BITMAP_PIXEL_LIMIT, readMaterial } from './materials';
 import { materialGeometry, materialExtent } from './paint-geometry';
-import { defaults, settingsFrom, touchOnlyMedia, type Settings, type Status } from './types';
+import {
+  defaults,
+  settingsFrom,
+  touchOnlyMedia,
+  type Settings,
+  type Status,
+  type Hunt,
+  type Approach,
+} from './types';
 import {
   layoutShards,
   mount,
@@ -27,70 +36,48 @@ import {
   paint,
   draw,
   gripPosition,
-  type Projection,
+  type Fragment,
   type Clip,
 } from './effects';
+
+type Aim = Pick<SpiderOptions, 'selector' | 'grip'>;
 
 const RECORD_LIMIT = 512;
 const DOM_LIMIT = 72;
 const MARGIN = 150;
-const darkColors = ['#66eaff', '#ff8ccc', '#bd9bff', '#ffb273', '#8effd1'];
-const lightColors = ['#00768c', '#ad256a', '#6541b8', '#ae4a15', '#117153'];
+const darkColors = ['#66eaff', '#ff8ccc', '#bd9bff', '#ffb273', '#8effd1'] as const;
+const lightColors = ['#00768c', '#ad256a', '#6541b8', '#ae4a15', '#117153'] as const;
 const clamp = (x: number, a: number, b: number) => Math.max(a, Math.min(b, x));
-type Mode =
-  | 'arrive'
-  | 'scan'
-  | 'notice'
-  | 'investigate'
-  | 'lock'
-  | 'prepare'
-  | 'strike'
-  | 'settle'
-  | 'aftermath'
-  | 'recover';
-interface Fragment extends Projection {
-  sourceMasked?: boolean;
-  documentX: number;
-  documentY: number;
-  sourceWidth: number;
-  sourceHeight: number;
-  intensity: number;
-  clips: HTMLElement[];
-  liveScroll: boolean;
-  layoutDirty: boolean;
-  strikeDuration: number;
-  strikeElapsed: number;
-  settleDuration: number;
-}
 const styles = `
-:host{all:initial!important;position:fixed!important;inset:0!important;z-index:2147483647!important;pointer-events:none!important;contain:strict!important;color-scheme:dark!important;display:block!important;}
+:host{all:initial!important;position:fixed!important;inset:0!important;z-index:2147483646!important;pointer-events:none!important;contain:strict!important;color-scheme:dark!important;display:block!important;}
 *{box-sizing:border-box}canvas,.pieces{position:absolute;inset:0;pointer-events:none}canvas{width:100%;height:100%}.piece{position:absolute;display:block;transform-origin:0 50%;pointer-events:none;user-select:none;white-space:pre}.shard{position:absolute;display:block;left:0;top:0;white-space:pre;transform-origin:0 50%;text-shadow:.65px .65px 0 #07102225;pointer-events:none}
-.controls{position:absolute;bottom:20px;left:50%;transform:translateX(-50%);display:flex;flex-direction:column;align-items:center;gap:12px;width:max-content;max-width:96vw}.dock{display:flex;align-items:center;gap:12px;max-width:100%;background:#10101cf2;color:#d9d9e9;border:1px solid #45425e;border-radius:100px;padding:10px 12px 10px 18px;box-shadow:0 8px 40px #0005;font:12px/1.4 system-ui,sans-serif;pointer-events:auto;white-space:nowrap}
-.dot{width:6px;height:6px;border-radius:50%;background:#bdffa3;box-shadow:0 0 9px #bdffa355}.wordmark{font-weight:700;letter-spacing:.5px}.activity{color:#c5c1d8;min-width:145px;max-width:260px;white-space:normal}button{font:inherit;cursor:pointer;color:#eeeefa;border:1px solid #45425e;background:#232132;border-radius:100px;padding:7px 12px}button:hover{border-color:#b6a7ff;background:#383148}button:focus-visible{outline:2px solid #b6ff96;outline-offset:3px}.restore{color:#baff9a}.tip{pointer-events:auto;display:flex;align-items:center;gap:12px;width:max-content;max-width:90vw;color:#bbb7d0;background:#11121df2;border:1px solid #393448;padding:10px 18px;border-radius:9px;font:12px/1.5 system-ui,sans-serif;text-align:center}.tip button{flex-shrink:0;min-height:44px}.hide,.touch-guidance{display:none}@media(max-width:600px){.controls{width:calc(100vw - 24px);max-width:480px}.activity{font-size:11px;min-width:0;max-width:none;line-height:1.4;overflow-wrap:anywhere}.dock{display:grid;grid-template-columns:minmax(0,1fr) auto auto;width:100%;gap:8px;padding:7px;border-radius:18px}.dock button{padding:9px 10px;min-width:64px;min-height:44px}.dot,.wordmark{display:none}.tip{width:100%;max-width:100%;font-size:11px;padding:9px}}@media ${touchOnlyMedia}{.pointer-guidance{display:none}.touch-guidance{display:inline}}
+.controls{position:absolute;bottom:20px;left:50%;transform:translateX(-50%);width:min(480px,100vw - 24px);display:grid;gap:10px;user-select:none;font:13px/1.35 system-ui,sans-serif;color:#eeeefa}
+.dock,.tip{pointer-events:auto;display:flex;align-items:center;gap:8px;padding:7px 8px 7px 16px;background:#17151f;border:1px solid #494259;border-radius:16px;box-shadow:0 6px 22px #0005}
+.dock{min-height:60px}.activity,.tip span{flex:1;color:#d5cfe4;overflow-wrap:anywhere}
+button{flex:none;font:inherit;cursor:pointer;color:inherit;border:1px solid #554e67;background:#282433;border-radius:10px;width:74px;height:44px}
+button:hover{border-color:#ccb7ff}button:focus-visible{outline:2px solid #c3ffa1;outline-offset:2px}
+.restore{color:#c3ffa1}.tip button{width:44px;font-size:20px}.tip span{white-space:pre-line}
+@media(max-width:500px){.activity{align-self:flex-start}}
+@media(max-width:400px){.dock{padding:6px 6px 6px 10px;gap:6px;min-height:66px;line-height:1.3}button{width:68px}}
 `;
 export class Cr4wler {
-  constructor(private readonly idleSeed?: number) {}
+  constructor(private readonly idleSeed?: number) {
+    // A single per-visitor name for our highlights and masks, including on HTTP.
+    const id = crypto.getRandomValues(new Uint32Array(4)).join('-');
+    this.highlightName = `cr4wler-${id}`;
+    this.maskAttribute = `data-cr4wler-mask-${id}`;
+  }
   private activityVoice = createActivityVoice();
-  private listeners = new Set<(status: Status) => void>();
-  private reportedStatus = '';
+  onControlsChange?: (status: Status) => void;
   private hintShown = false;
   private focusReturn: HTMLElement | null = null;
   private touchOnly = matchMedia(touchOnlyMedia);
-  subscribe(listener: (status: Status) => void) {
-    this.listeners.add(listener);
-    listener(this.status());
-    return () => this.listeners.delete(listener);
-  }
   private notify() {
-    if (!this.listeners.size) return;
     const status = this.status();
-    const signature = JSON.stringify(status);
-    if (signature === this.reportedStatus) return;
-    this.reportedStatus = signature;
-    for (const listener of this.listeners) listener(status);
+    this.onControlsChange?.(status);
+    return status;
   }
   private host: HTMLDivElement | null = null;
-  private root: ShadowRoot | null = null;
   private pieces: HTMLDivElement | null = null;
   private overflow: HTMLCanvasElement | null = null;
   private spider: Spider | null = null;
@@ -115,15 +102,10 @@ export class Cr4wler {
   private nextScan = 0;
   private nextChoice = 0;
   private fragments: Fragment[] = [];
-  private current: Fragment | null = null;
+  private hunt: Hunt = { phase: 'arrive' };
+  private phaseTime = 0;
+  // A previous mark may still be settling when the next pursuit starts.
   private settling: Fragment | null = null;
-  private candidate: Target | null = null;
-  private candidateIntent: Target | null = null;
-  private lockedContact: Point | null = null;
-  private lockedRect: DOMRect | null = null;
-  private candidateAge = 0;
-  private candidateSource: 'hover' | 'autonomous' | '' = '';
-  private candidateAt = 0;
   private scanRevision = 0;
   private hover: { target: Target; at: number; anchor: Point } | null = null;
   private hoverCommittedAt = -100;
@@ -139,38 +121,32 @@ export class Cr4wler {
   private manualUntil = 0;
   private idleInputUntil = 0;
   private manualAnchor: Point | null = null;
-  private edgeDirection = 0;
-  private edgeProximity = 0;
-  private edgeSince = 0;
-  private edgeStarted = 0;
-  private edgeDistance = 0;
-  private edgeVelocity = 0;
-  private edgeExhausted = false;
-  private edgeAnchor: Point | null = null;
-  private edgeScroller: Element | null = null;
-  private edgeBounds = { top: 0, bottom: innerHeight };
+  private edge: {
+    scroller: Element;
+    direction: number;
+    proximity: number;
+    since: number;
+    started: number;
+    distance: number;
+    velocity: number;
+  } | null = null;
+  private edgeRest: Point | null = null;
   private ownScroll: { target: Element; top: number; left: number } | null = null;
-  private phaseChangedAt = 0;
-  private reportedPhase = '';
-  private mode: Mode = 'arrive';
-  private phaseTime = 0;
   private nextId = 1;
   private visibleCount = 0;
-  private limitReached = false;
+
   private geometryDirty = false;
   private layoutDirty = false;
-  private movedScrollers = new Set<EventTarget>();
+  private movedScrollers = new Set<Element>();
   private destination: Point = { x: innerWidth * 0.62, y: innerHeight * 0.38 };
   private pointer: Point = { x: -1000, y: -1000 };
   private pointerSurfaceOffset: Point = { x: scrollX, y: scrollY };
-  private nextTelemetry = 0;
   private surfaceOffset: Point = { x: scrollX, y: scrollY };
-  private lastSpiderOptions: SpiderOptions | null = null;
   private surface: 'light' | 'dark' = 'dark';
   private highlight: Highlight | null = null;
   private selection: Highlight | null = null;
-  private highlightName = `cr4wler-${crypto.randomUUID()}`;
-  private maskAttribute = `data-cr4wler-mask-${crypto.randomUUID()}`;
+  private readonly highlightName: string;
+  private readonly maskAttribute: string;
   private materialMaskStyle: CSSStyleDeclaration | null = null;
   private highlightStyle: HTMLStyleElement | null = null;
   private observer: MutationObserver | null = null;
@@ -179,6 +155,33 @@ export class Cr4wler {
   private pauseButton: HTMLButtonElement | null = null;
   private tip: HTMLElement | null = null;
 
+  private get limitReached() {
+    return this.fragments.length >= RECORD_LIMIT;
+  }
+  private get mode() {
+    return this.hunt.phase;
+  }
+  private get current() {
+    return this.hunt.phase === 'strike' ? this.hunt.record : null;
+  }
+  private get candidate() {
+    return 'target' in this.hunt ? this.hunt.target : null;
+  }
+  private enter(hunt: Hunt) {
+    this.hunt = hunt;
+    this.phaseTime = 0;
+    this.updateActivity();
+  }
+  private get phase(): Status['phase'] {
+    // The demo and the isolated extension cannot share JS state. The overlay
+    // itself identifies an existing visitor without looking inside its shadow root.
+    if (!this.host)
+      return document.querySelector(':root > [data-cr4wler-root]') ? 'occupied' : 'off';
+    if (this.paused) return 'paused';
+    if (this.reduced.matches) return 'quiet';
+    if (this.limitReached && !this.current) return 'limit';
+    return this.mode;
+  }
   status(): Status {
     return {
       ...this.settings,
@@ -188,48 +191,30 @@ export class Cr4wler {
       fragments: this.fragments.length,
       visibleFragments: this.visibleCount,
       recordLimitReached: this.limitReached,
-      phase: this.paused
-        ? 'paused'
-        : this.reduced.matches
-          ? 'quiet'
-          : this.limitReached && !this.current
-            ? 'limit'
-            : this.mode,
+      phase: this.phase,
     };
   }
   configure(value: Partial<Settings>) {
     const followed = this.settings.followMouse;
     const previousType = this.settings.personality;
     this.settings = settingsFrom({ ...this.settings, ...value });
-    if (followed !== this.settings.followMouse || previousType !== this.settings.personality)
+    if (!followed && this.following) this.cancelDiscovery();
+    if (followed !== this.settings.followMouse || previousType !== this.settings.personality) {
+      this.cancelCandidate();
       this.clearFollowIntent();
+    }
     if (
       previousType !== this.settings.personality &&
       this.spider &&
-      this.lastSpiderOptions &&
       (this.paused || this.reduced.matches)
-    ) {
-      this.lastSpiderOptions = {
-        ...this.lastSpiderOptions,
-        ...this.settings,
-        // A cancelled hover must not remain painted by this static type change.
-        // An already committed paused impact keeps its owned footprint.
-        selector: this.current ? this.lastSpiderOptions.selector : undefined,
-        grip: this.current ? this.lastSpiderOptions.grip : undefined,
-        attention: undefined,
-        pointer: undefined,
-        pursuing: false,
-        idle: false,
-      };
-      this.spider.update(0, this.time, this.spider.position, this.lastSpiderOptions);
-      this.spider.render();
-    }
+    )
+      this.drawResting(this.spider);
     this.updateActivity();
-    return this.status();
+    return this.notify();
   }
   summon(value?: Partial<Settings>, firstUse = false) {
-    this.configure(value ?? {});
-    if (this.host) return this.status();
+    const status = value ? this.configure(value) : this.status();
+    if (status.active || status.phase === 'occupied') return status;
     this.abort = new AbortController();
     this.discovery = new AbortController();
     this.quality = new RuntimeQuality();
@@ -238,67 +223,85 @@ export class Cr4wler {
     this.nextBoundsCheck = 0;
     this.paused = false;
     this.hidden = document.hidden;
-    this.time = this.phaseTime = this.previous = 0;
-    this.mode = 'arrive';
-    this.nextScan = this.nextChoice = this.nextTelemetry = 0;
+    this.time = this.previous = 0;
+    this.enter({ phase: 'arrive' });
+    this.nextScan = this.nextChoice = 0;
     this.nextId = 1;
-    this.limitReached = false;
     this.blurred = false;
     this.clearFollowIntent();
     this.manualUntil = 0;
     this.idleInputUntil = 0;
     this.pointerInputAnchor = null;
     this.manualAnchor = null;
-    this.host = document.createElement('div');
+    this.pageMotionPending = false;
     this.focusReturn =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const { signal } = this.abort;
+    this.mountVisitor(firstUse, signal);
+    this.listenForInput(signal);
+    this.watchPage(signal);
+    this.updateActivity();
+    this.resumeFrames();
+    const active = this.notify();
+    // A manual Summon replaces the focused button with the dock.
+    if (this.focusReturn?.hidden) this.pauseButton?.focus({ preventScroll: true });
+    return active;
+  }
+
+  private mountVisitor(firstUse: boolean, signal: AbortSignal) {
+    this.host = document.createElement('div');
     this.host.dataset.cr4wlerIgnore = '';
     this.host.dataset.cr4wlerRoot = '';
-    this.root = this.host.attachShadow({ mode: 'open' });
+    const root = this.host.attachShadow({ mode: 'open' });
     const css = document.createElement('style');
     css.textContent = styles;
-    this.root.append(css);
-    this.overflow = document.createElement('canvas');
-    this.overflow.className = 'aftermath-overflow';
-    this.overflow.setAttribute('aria-hidden', 'true');
-    this.root.append(this.overflow);
     this.pieces = document.createElement('div');
     this.pieces.className = 'pieces';
     this.pieces.setAttribute('aria-hidden', 'true');
-    this.root.append(this.pieces);
     const canvas = document.createElement('canvas');
     canvas.className = 'visitor';
     canvas.setAttribute('aria-hidden', 'true');
-    this.root.append(canvas);
     const dock = document.createElement('div');
     const controls = document.createElement('div');
     controls.className = 'controls';
     dock.className = 'dock';
     dock.setAttribute('role', 'region');
     dock.setAttribute('aria-label', 'Cr4wler controls');
-    // This is our own static control markup, never page HTML.
-    dock.innerHTML =
-      '<span class="dot" aria-hidden="true"></span><span class="wordmark">cr4wler</span><span class="activity"></span><button class="pause" type="button" data-copy="pause">Pause</button><button class="restore" type="button" data-copy="restore">Restore</button>';
-    paintCopy(dock);
-    dock.querySelector('.restore')!.setAttribute('title', copy.restoreTitle);
-    controls.append(dock);
-    this.activity = dock.querySelector('.activity');
-    this.pauseButton = dock.querySelector('.pause');
+    const button = (name: string, label: string, action: () => void) => {
+      const el = document.createElement('button');
+      el.type = 'button';
+      el.className = name;
+      el.textContent = label;
+      el.addEventListener('click', action, { signal });
+      return el;
+    };
+    this.activity = document.createElement('span');
+    this.activity.className = 'activity';
+    this.pauseButton = button('pause', copy.pause, () => this.pause());
+    const restore = button('restore', copy.restore, () => this.restore());
+    restore.title = copy.restoreTitle;
+    dock.append(this.activity, this.pauseButton, restore);
     if (firstUse && !this.hintShown) {
       this.hintShown = true;
-      this.tip = document.createElement('div');
-      this.tip.className = 'tip';
-      this.tip.setAttribute('role', 'note');
-      this.tip.innerHTML =
-        '<span><span class="pointer-guidance" data-copy="hintPointer"></span><span class="touch-guidance" data-copy="hintTouch"></span><br><span data-copy="restoreHelp"></span></span><button type="button" aria-label="Dismiss first-use hint" data-copy="dismissHint"></button>';
-      paintCopy(this.tip);
-      controls.prepend(this.tip);
+      const tip = document.createElement('div');
+      tip.className = 'tip';
+      tip.setAttribute('role', 'note');
+      this.tip = document.createElement('span');
+      this.updateHint();
+      const dismiss = button('dismiss', '×', () => {
+        this.pauseButton?.focus({ preventScroll: true });
+        tip.remove();
+        this.tip = null;
+      });
+      dismiss.setAttribute('aria-label', 'Dismiss first-use hint');
+      tip.append(this.tip, dismiss);
+      controls.append(tip);
     }
-    this.root.append(controls);
+    controls.append(dock);
+    root.append(css, this.pieces, canvas, controls);
     document.documentElement.append(this.host);
     this.spider = new Spider(canvas, this.idleSeed);
     this.surfaceOffset = { x: scrollX, y: scrollY };
-    this.lastSpiderOptions = null;
     this.surface = this.detectSurface(document.body);
     this.resize();
     if ('highlights' in CSS && typeof Highlight !== 'undefined') {
@@ -316,18 +319,14 @@ export class Cr4wler {
       const rule = this.highlightStyle.sheet?.cssRules[2];
       this.materialMaskStyle = rule instanceof CSSStyleRule ? rule.style : null;
     }
-    const signal = this.abort.signal;
-    this.tip?.querySelector('button')?.addEventListener(
-      'click',
-      () => {
-        this.pauseButton?.focus({ preventScroll: true });
-        this.tip?.remove();
-        this.tip = null;
-      },
-      { signal },
-    );
-    this.pauseButton?.addEventListener('click', () => this.pause(), { signal });
-    dock.querySelector('.restore')?.addEventListener('click', () => this.restore(), { signal });
+  }
+  private updateHint() {
+    if (this.tip)
+      this.tip.textContent =
+        (this.touchOnly.matches ? copy.hintTouch : copy.hintPointer) + '\n' + copy.restoreHelp;
+  }
+  private listenForInput(signal: AbortSignal) {
+    const passive = { passive: true, signal };
     document.addEventListener(
       'keydown',
       (e) => {
@@ -356,30 +355,31 @@ export class Cr4wler {
         if (e.pointerType === 'touch') return;
         this.onPointer(e.clientX, e.clientY);
       },
-      { passive: true, signal },
+      passive,
     );
-    window.addEventListener('wheel', () => this.manualNavigation(), { passive: true, signal });
-    window.addEventListener('touchstart', () => this.manualNavigation(), { passive: true, signal });
-    window.addEventListener('touchmove', () => this.manualNavigation(), { passive: true, signal });
+    const manual = () => this.manualNavigation();
+    for (const event of ['wheel', 'touchstart', 'touchmove'])
+      window.addEventListener(event, manual, passive);
     window.addEventListener(
       'pointerdown',
       (e) => {
         // Page controls and scrollbar drags belong to the page. The dock keeps
         // its existing Pause freeze semantics; no event is cancelled.
-        if (!e.composedPath().includes(this.host!)) this.manualNavigation(false);
+        if (this.host && !e.composedPath().includes(this.host)) this.manualNavigation(false);
       },
       { passive: true, capture: true, signal },
     );
-    document.documentElement.addEventListener('pointerleave', () => this.clearFollowIntent(), {
-      passive: true,
-      signal,
-    });
+    document.documentElement.addEventListener(
+      'pointerleave',
+      () => this.clearFollowIntent(),
+      passive,
+    );
     window.addEventListener(
       'pointerout',
       (e) => {
         if (!e.relatedTarget) this.clearFollowIntent();
       },
-      { passive: true, signal },
+      passive,
     );
     window.addEventListener(
       'blur',
@@ -396,15 +396,17 @@ export class Cr4wler {
       },
       { signal },
     );
-    window.addEventListener(
-      'resize',
-      () => {
-        this.resizeDirty = true;
-        this.scheduleGeometry(true);
-        this.invalidateScan();
-      },
-      { passive: true, signal },
-    );
+  }
+  private watchPage(signal: AbortSignal) {
+    const passive = { passive: true, signal };
+    const resize = () => {
+      this.resizeDirty = true;
+      this.scheduleGeometry(true);
+      this.invalidateScan();
+    };
+    window.addEventListener('resize', resize, passive);
+    window.visualViewport?.addEventListener('resize', resize, passive);
+    window.visualViewport?.addEventListener('scroll', () => this.scheduleGeometry(), passive);
     window.addEventListener(
       'scroll',
       (e) => {
@@ -419,26 +421,12 @@ export class Cr4wler {
           )
             this.manualNavigation(false);
         }
-        if (e.target) this.movedScrollers.add(e.target);
+        if (e.target instanceof Element) this.movedScrollers.add(e.target);
         this.scheduleGeometry();
         this.invalidateScan();
-        if (this.pointerActive) this.pointerDirty = true;
       },
       { passive: true, capture: true, signal },
     );
-    window.visualViewport?.addEventListener(
-      'resize',
-      () => {
-        this.resizeDirty = true;
-        this.scheduleGeometry(true);
-        this.invalidateScan();
-      },
-      { passive: true, signal },
-    );
-    window.visualViewport?.addEventListener('scroll', () => this.scheduleGeometry(), {
-      passive: true,
-      signal,
-    });
     window.addEventListener('pagehide', () => this.restore(), { signal });
     document.addEventListener(
       'load',
@@ -458,9 +446,7 @@ export class Cr4wler {
         if (this.hidden) {
           if (!this.paused) this.spider?.interruptIdle();
           this.clearFollowIntent();
-          cancelAnimationFrame(this.raf);
-          this.raf = 0;
-          this.cancelDiscovery();
+          this.suspendFrames();
         } else {
           this.scheduleGeometry(true);
           this.resumeFrames();
@@ -468,23 +454,23 @@ export class Cr4wler {
       },
       { signal },
     );
+    this.touchOnly.addEventListener(
+      'change',
+      () => {
+        this.cancelCandidate();
+        this.clearFollowIntent();
+        this.updateHint();
+        this.notify();
+      },
+      { signal },
+    );
     this.reduced.addEventListener(
       'change',
       () => {
         this.clearFollowIntent();
-        // Committed aftermath stays; only an uncommitted lock is abandoned.
-        this.cancelCandidate();
-        if (this.current) {
-          this.current.progress = 1;
-          this.current.settleProgress = 1;
-          paint(this.current);
-          this.current = null;
-        }
-        this.finishSettling();
-        this.mode = 'scan';
-        this.phaseTime = 0;
+        this.interruptHunt('scan');
         this.scheduleGeometry();
-        this.updateActivity();
+        this.notify();
         this.resumeFrames();
       },
       { signal },
@@ -517,11 +503,9 @@ export class Cr4wler {
         'form',
       ],
     });
-    if (typeof ResizeObserver !== 'undefined') {
-      this.resizeObserver = new ResizeObserver(() => this.scheduleGeometry(true));
-      this.resizeObserver.observe(document.documentElement);
-      if (document.body) this.resizeObserver.observe(document.body);
-    }
+    this.resizeObserver = new ResizeObserver(() => this.scheduleGeometry(true));
+    this.resizeObserver.observe(document.documentElement);
+    if (document.body) this.resizeObserver.observe(document.body);
     document.fonts?.addEventListener(
       'loadingdone',
       () => {
@@ -531,9 +515,6 @@ export class Cr4wler {
       },
       { signal },
     );
-    this.updateActivity();
-    this.resumeFrames();
-    return this.status();
   }
   pause() {
     if (!this.host) return this.status();
@@ -542,20 +523,16 @@ export class Cr4wler {
     if (this.pauseButton) this.pauseButton.textContent = this.paused ? copy.resume : copy.pause;
     this.updateActivity();
     if (this.paused) {
-      cancelAnimationFrame(this.raf);
-      this.raf = 0;
-      this.cancelDiscovery();
+      this.suspendFrames();
       if (this.geometryDirty) this.requestFrame();
     } else this.resumeFrames();
-    return this.status();
+    return this.notify();
   }
   restore() {
     const returnFocus = document.activeElement === this.host;
     this.clearFollowIntent();
     this.scanRevision++;
-    cancelAnimationFrame(this.raf);
-    this.raf = 0;
-    this.cancelDiscovery();
+    this.suspendFrames();
     this.abort.abort();
     for (const record of this.fragments) this.unmaskMaterial(record);
     this.observer?.disconnect();
@@ -574,35 +551,26 @@ export class Cr4wler {
     this.materialMaskStyle = null;
     this.host?.remove();
     this.host = null;
-    this.root = null;
     this.pieces = null;
     this.overflow = null;
     this.spider = null;
     this.activity = this.pauseButton = this.tip = null;
     this.resizeDirty = false;
     this.boundsCache = new WeakMap();
-    this.lastSpiderOptions = null;
     this.pageSurfaces.clear();
     this.targets = [];
     this.fragments = [];
-    this.current = null;
     this.settling = null;
-    this.candidate = null;
-    this.candidateIntent = null;
-    this.lockedContact = null;
-    this.lockedRect = null;
-    this.scanning = false;
+    this.enter({ phase: 'arrive' });
     this.paused = false;
     this.visibleCount = 0;
-    this.limitReached = false;
     this.geometryDirty = this.layoutDirty = false;
     this.movedScrollers.clear();
-    this.mode = 'arrive';
-    this.notify();
+    const status = this.notify();
     if (returnFocus && this.focusReturn?.isConnected)
       this.focusReturn.focus({ preventScroll: true });
     this.focusReturn = null;
-    return this.status();
+    return status;
   }
   private palette() {
     return this.surface === 'light' ? lightColors : darkColors;
@@ -610,25 +578,25 @@ export class Cr4wler {
   private detectSurface(element: HTMLElement | null): 'light' | 'dark' {
     for (let current = element; current; current = current.parentElement) {
       const color = getComputedStyle(current).backgroundColor;
-      const values = color.match(/[\d.]+/g)?.map(Number);
-      if (!values || values.length < 3 || (values.length === 4 && values[3] < 0.5)) continue;
-      return values[0] * 0.2126 + values[1] * 0.7152 + values[2] * 0.0722 > 135 ? 'light' : 'dark';
+      const [red, green, blue, alpha = 1] = color.match(/[\d.]+/g)?.map(Number) ?? [];
+      if (red === undefined || green === undefined || blue === undefined || alpha < 0.5) continue;
+      return red * 0.2126 + green * 0.7152 + blue * 0.0722 > 135 ? 'light' : 'dark';
     }
     return 'light';
   }
   private resize() {
     const dpr = Math.min(devicePixelRatio, 2);
     this.spider?.resize(innerWidth, innerHeight, dpr);
-    if (this.overflow) {
-      this.overflow.width = Math.round(innerWidth * dpr);
-      this.overflow.height = Math.round(innerHeight * dpr);
-    }
     this.destination.x = clamp(this.destination.x, 70, Math.max(70, innerWidth - 70));
     this.destination.y = clamp(this.destination.y, 110, Math.max(110, innerHeight - 150));
-    this.spider?.render();
   }
   private requestFrame() {
     if (!this.raf && !this.hidden && this.host) this.raf = requestAnimationFrame(this.frame);
+  }
+  private suspendFrames() {
+    cancelAnimationFrame(this.raf);
+    this.raf = 0;
+    this.cancelDiscovery();
   }
   private resumeFrames() {
     this.previous = performance.now();
@@ -640,24 +608,15 @@ export class Cr4wler {
     this.scanning = false;
   }
   private targetFresh(target: Target) {
-    if (!valid(target)) return false;
     if (this.boundsCache.get(target) !== this.boundsRevision) {
       const supported =
-        target.material && target.material !== 'text'
+        target.material !== 'text'
           ? this.readUnmaskedMaterials(() => fresh(target))
           : fresh(target);
       if (supported) this.boundsCache.set(target, this.boundsRevision);
       return supported;
     }
-    const r = target.rect;
-    return (
-      r.width > 12 &&
-      r.height > (target.material === 'rule' ? 0 : 5) &&
-      r.top >= 6 &&
-      r.bottom <= innerHeight - 6 &&
-      r.left >= 0 &&
-      r.right <= innerWidth
-    );
+    return valid(target) && inViewport(target);
   }
   private invalidateScan() {
     this.scanRevision++;
@@ -666,36 +625,36 @@ export class Cr4wler {
   }
   private cancelCandidate() {
     this.selection?.clear();
-    this.candidate = null;
-    this.candidateIntent = null;
-    this.lockedContact = null;
-    this.lockedRect = null;
-    this.candidateSource = '';
-    this.candidateAge = 0;
-    if (['notice', 'investigate', 'lock', 'prepare'].includes(this.mode)) {
-      this.mode = 'scan';
-      this.phaseTime = 0;
+    if (this.candidate) this.enter({ phase: 'scan' });
+  }
+  private interruptHunt(phase: 'scan' | 'recover') {
+    this.hover = null;
+    this.selection?.clear();
+    this.finishSettling();
+    // Preserve the committed mark, even if its grip has just left the viewport.
+    if (this.current) {
+      this.current.progress = this.current.settleProgress = 1;
+      paint(this.current);
     }
+    this.enter({ phase });
   }
   private release(record: Fragment) {
     if (this.settling === record) {
       this.settling = null;
-      if (this.mode === 'settle') this.mode = 'scan';
+      if (this.mode === 'settle') this.enter({ phase: 'scan' });
     }
     this.unmaskMaterial(record);
-    this.highlight?.delete(record.target.range);
+    if (record.target.material === 'text') this.highlight?.delete(record.target.range);
     record.el?.remove();
     record.el = null;
+    const wasFull = this.limitReached;
     this.fragments = this.fragments.filter((f) => f !== record);
+    if (wasFull) this.notify();
     if (!this.fragments.some((f) => f.target.node === record.target.node))
       this.pageSurfaces.unmask(record.target.node);
     if (!this.fragments.some((f) => f.target.element === record.target.element))
       this.resizeObserver?.unobserve(record.target.element);
-    if (this.current === record) {
-      this.current = null;
-      this.mode = 'scan';
-      this.phaseTime = 0;
-    }
+    if (this.current === record) this.enter({ phase: 'scan' });
   }
   private bitmapPixels(except?: Fragment): number {
     return this.fragments.reduce((sum, record) => {
@@ -724,7 +683,7 @@ export class Cr4wler {
     }
   }
   private maskMaterial(record: Fragment) {
-    if (!record.target.material || record.target.material === 'text') return;
+    if (record.target.material === 'text') return;
     if (!record.materialPaint?.bitmap && record.target.material !== 'rule') {
       this.unmaskMaterial(record);
       return;
@@ -758,8 +717,7 @@ export class Cr4wler {
     for (const record of this.fragments) {
       const touched =
         !record.target.node.isConnected ||
-        (!!record.target.material &&
-          record.target.material !== 'text' &&
+        (record.target.material !== 'text' &&
           relevant.some((r) => record.target.element.contains(r.target))) ||
         relevant.some((r) =>
           r.type === 'characterData'
@@ -774,15 +732,15 @@ export class Cr4wler {
       if (!valid(record.target)) this.release(record);
       else record.layoutDirty = true;
     }
+    const candidate = this.candidate;
     if (
-      this.candidate &&
-      (!valid(this.candidate) ||
+      candidate &&
+      (!valid(candidate) ||
         relevant.some(
-          (r) =>
-            r.target === this.candidate!.node ||
-            (r.target instanceof Element &&
-              (r.target.contains(this.candidate!.element) ||
-                this.candidate!.element.contains(r.target))),
+          ({ target }) =>
+            target === candidate.node ||
+            (target instanceof Element &&
+              (target.contains(candidate.element) || candidate.element.contains(target))),
         ))
     )
       this.cancelCandidate();
@@ -840,7 +798,7 @@ export class Cr4wler {
     this.readUnmaskedMaterials(() => this.readGeometry());
   }
   private readGeometry() {
-    if (!this.pieces || !this.overflow) return;
+    if (!this.pieces) return;
     const reflow = this.layoutDirty;
     this.layoutDirty = this.geometryDirty = false;
     const clipCache = new Map<Element, DOMRect>();
@@ -852,56 +810,46 @@ export class Cr4wler {
     for (const record of this.fragments) {
       if (
         !record.target.node.isConnected ||
-        (record.target.material && record.target.material !== 'text' && !valid(record.target))
+        (record.target.material !== 'text' && !valid(record.target))
       ) {
         removed.push(record);
         continue;
       }
-      let rect = new DOMRect(
-        record.documentX - scrollX,
-        record.documentY - scrollY,
-        record.sourceWidth,
-        record.sourceHeight,
-      );
+      const { source, target } = record;
+      let rect = new DOMRect(source.x - scrollX, source.y - scrollY, source.width, source.height);
       const nearby =
         rect.bottom >= -MARGIN &&
         rect.top <= innerHeight + MARGIN &&
         rect.right >= -MARGIN &&
         rect.left <= innerWidth + MARGIN;
-      const scrolled = scrollers.some(
-        (node) => node instanceof Element && node.contains(record.target.element),
-      );
+      const scrolled = scrollers.some((node) => node.contains(target.element));
       if (reflow || record.layoutDirty || record.liveScroll || nearby || scrolled) {
+        rect = targetRect(target);
         if (
-          record.target.material &&
-          record.target.material !== 'text' &&
-          !materialGeometry(record.target.element)
+          target.material !== 'text' &&
+          (!materialGeometry(target.element) || !materialExtent(rect, target.material === 'rule'))
         ) {
           removed.push(record);
           continue;
         }
-        rect = targetRect(record.target);
-        if (
-          record.target.material &&
-          record.target.material !== 'text' &&
-          !materialExtent(rect, record.target.material === 'rule')
-        ) {
-          removed.push(record);
-          continue;
+        // A collapsed line has no dimensions to scale from. Keep the last
+        // measurable anchor through hiding, offscreen reflow and reappearance.
+        if (rect.width && rect.height) {
+          if (rect.width !== source.width || rect.height !== source.height) {
+            record.impact.x = (record.impact.x / source.width) * rect.width;
+            record.impact.y = (record.impact.y / source.height) * rect.height;
+            record.layoutDirty = true;
+          }
+          source.x = rect.x + scrollX;
+          source.y = rect.y + scrollY;
+          source.width = rect.width;
+          source.height = rect.height;
         }
-        record.documentX = rect.x + scrollX;
-        record.documentY = rect.y + scrollY;
       }
-      record.target.rect = rect;
-      this.boundsCache.set(record.target, this.boundsRevision);
+      target.rect = rect;
+      this.boundsCache.set(target, this.boundsRevision);
       if (reflow || record.layoutDirty)
-        Object.assign(
-          record,
-          this.anchorTraits(
-            record.target.element,
-            !!record.target.material && record.target.material !== 'text',
-          ),
-        );
+        Object.assign(record, this.anchorTraits(target.element, target.material !== 'text'));
       record.clip = this.clipFor(record, clipCache);
       // A scroller hiding the source must hide its projection too, even if the scar extends out.
       const shown =
@@ -911,48 +859,36 @@ export class Cr4wler {
         rect.top < record.clip.bottom &&
         rect.right > record.clip.left &&
         rect.left < record.clip.right;
-      if (shown) {
-        const resized =
-          Math.abs(rect.width - record.sourceWidth) > 0.5 ||
-          Math.abs(rect.height - record.sourceHeight) > 0.5;
-        if (resized && record.impact) {
-          record.impact.x *= rect.width / Math.max(1, record.sourceWidth);
-          record.impact.y *= rect.height / Math.max(1, record.sourceHeight);
-        }
-        if (reflow || record.layoutDirty || resized || !record.shards.length) {
-          const style = getComputedStyle(record.target.element);
-          const typographyChanged =
-            record.target.font !== style.font ||
-            record.target.letterSpacing !== style.letterSpacing;
-          record.target.font = style.font;
-          record.target.letterSpacing = style.letterSpacing;
-          if (style.display === 'none' || style.visibility !== 'visible' || style.opacity === '0') {
-            unmount.push(record);
-            continue;
-          }
-          if (record.layoutDirty || resized || typographyChanged || !record.shards.length) {
-            if (
-              record.target.material &&
-              record.target.material !== 'text' &&
-              !record.materialPaint?.fallback
-            )
-              record.materialPaint = readMaterial(
-                record.target,
-                BITMAP_PIXEL_LIMIT - this.bitmapPixels(record),
-                record.impact,
-              );
-            record.shards = layoutShards(record, record.intensity);
-            rebuilds.add(record);
-          }
-          record.layoutDirty = false;
-        }
-        visible.push(record);
-      } else {
+      if (!shown) {
         record.layoutDirty ||= reflow;
         unmount.push(record);
+        continue;
       }
-      record.sourceWidth = rect.width;
-      record.sourceHeight = rect.height;
+      if (target.material === 'text' && (reflow || record.layoutDirty)) {
+        const style = visibleTextStyle(target.element);
+        if (!style) {
+          record.layoutDirty = true;
+          unmount.push(record);
+          continue;
+        }
+        if (target.font !== style.font || target.letterSpacing !== style.letterSpacing) {
+          target.font = style.font;
+          target.letterSpacing = style.letterSpacing;
+          record.layoutDirty = true;
+        }
+      }
+      if (record.layoutDirty) {
+        if (target.material !== 'text' && !record.materialPaint?.fallback)
+          record.materialPaint = readMaterial(
+            target,
+            BITMAP_PIXEL_LIMIT - this.bitmapPixels(record),
+            record.impact,
+          );
+        record.shards = layoutShards(record);
+        rebuilds.add(record);
+        record.layoutDirty = false;
+      }
+      visible.push(record);
     }
     // Complete all source and clip reads before touching projection DOM.
     if (this.candidate) {
@@ -970,19 +906,33 @@ export class Cr4wler {
     this.visibleCount = visible.length;
     // Active impact and settling retain DOM projections; excess *visible* settled effects
     // retain their exact geometry on the shared canvas instead of being discarded.
-    if (this.settling && visible.includes(this.settling)) {
-      visible.splice(visible.indexOf(this.settling), 1);
-      visible.unshift(this.settling);
+    for (const active of [this.settling, this.current]) {
+      if (!active) continue;
+      const index = visible.indexOf(active);
+      if (index > 0) {
+        visible.splice(index, 1);
+        visible.unshift(active);
+      }
     }
-    if (this.current && visible.includes(this.current)) {
-      visible.splice(visible.indexOf(this.current), 1);
-      visible.unshift(this.current);
-    }
-    const ctx = this.overflow.getContext('2d');
-    if (ctx) {
+    let ctx: CanvasRenderingContext2D | null = null;
+    if (visible.length > DOM_LIMIT) {
+      if (!this.overflow) {
+        this.overflow = document.createElement('canvas');
+        this.overflow.className = 'aftermath-overflow';
+        this.overflow.setAttribute('aria-hidden', 'true');
+        this.pieces.before(this.overflow);
+      }
       const dpr = Math.min(devicePixelRatio, 2);
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.clearRect(0, 0, innerWidth, innerHeight);
+      const width = Math.round(innerWidth * dpr),
+        height = Math.round(innerHeight * dpr);
+      if (this.overflow.width !== width) this.overflow.width = width;
+      if (this.overflow.height !== height) this.overflow.height = height;
+      ctx = this.overflow.getContext('2d');
+      ctx?.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx?.clearRect(0, 0, innerWidth, innerHeight);
+    } else if (this.overflow) {
+      this.overflow.remove();
+      this.overflow = null;
     }
     visible.forEach((record, index) => {
       if (index < DOM_LIMIT) {
@@ -995,10 +945,6 @@ export class Cr4wler {
       }
     });
     this.updateActivity();
-    if (this.paused || this.reduced.matches) {
-      this.syncRestingSurface();
-      this.spider?.render();
-    }
   }
   /** A source point moves by the inverse document scroll in viewport coordinates. */
   private takeSurfaceDelta(): Point {
@@ -1007,55 +953,48 @@ export class Cr4wler {
     this.surfaceOffset = next;
     return delta;
   }
-  private strikeGrip(record: Fragment): SpiderOptions['grip'] {
+  private strikeGrip(record: Fragment) {
     return {
       point: gripPosition(record),
       progress: record.progress,
-      color: record.color,
+      color: record.target.color,
     };
   }
-  /** Bounded page contacts share one read clock throughout a frame. */
-  private readSurfaces(time = this.time, destination = this.destination) {
-    if (!this.spider || this.reduced.matches) return [];
-    return this.pageSurfaces.update(
-      time,
-      this.boundsRevision,
-      this.spider.position,
-      destination,
-      this.spider.feet,
-      this.spider.contactIds,
-      this.spider.surfaceContacts,
-    );
-  }
-  /** Paused geometry follows the page without advancing any gait clock. */
-  private syncRestingSurface() {
-    if (!this.spider || !this.lastSpiderOptions) return;
-    const surfaceDelta = this.takeSurfaceDelta();
-    const surfaces = this.readSurfaces();
+  /** A paused visit tracks the page without advancing the gait. Reduced motion
+   * draws a single resting pose and needs no surface discovery. */
+  private drawResting(spider: Spider) {
+    const quiet = this.reduced.matches;
+    const pose = spider.pose;
+    if (!quiet && !pose) return;
     const record = this.current;
     const target = record?.target ?? this.candidate;
-    this.spider.update(0, this.time, this.spider.position, {
-      ...this.lastSpiderOptions,
-      reducedMotion: this.reduced.matches,
-      surfaceDelta,
-      surfaces,
-      grip: record
-        ? this.strikeGrip(record)
-        : this.candidate && this.mode === 'prepare'
-          ? this.lastSpiderOptions.grip
-          : undefined,
+    const destination = quiet
+      ? { x: innerWidth * 0.72, y: Math.min(140, innerHeight * 0.3) }
+      : spider.position;
+    spider.update(0, destination, {
+      ...this.settings,
+      reducedMotion: quiet,
+      quality: this.quality.level,
+      surface: this.surface,
+      surfaceDelta: this.takeSurfaceDelta(),
+      surfaces: quiet
+        ? undefined
+        : this.pageSurfaces.update(this.time, this.boundsRevision, spider, this.destination),
+      grip: record ? this.strikeGrip(record) : this.mode === 'prepare' ? pose?.grip : undefined,
       selector:
-        target && this.targetFresh(target) && this.lastSpiderOptions.selector
+        target && this.targetFresh(target) && pose?.selector
           ? {
-              ...this.lastSpiderOptions.selector,
+              ...pose.selector,
               rect: target.rect,
-              aim: record ? gripPosition(record) : (this.lockedContact ?? undefined),
+              aim: record
+                ? gripPosition(record)
+                : 'contact' in this.hunt
+                  ? this.hunt.contact
+                  : undefined,
             }
           : undefined,
-      attention: undefined,
-      pointer: undefined,
-      pursuing: false,
     });
+    spider.render();
   }
   private async scan() {
     if (this.scanning || this.limitReached || this.reduced.matches || !this.highlight) return;
@@ -1074,10 +1013,7 @@ export class Cr4wler {
   }
   private occupied(target: Target) {
     return this.fragments.some((record) => {
-      if (
-        (record.target.material && record.target.material !== 'text') ||
-        (target.material && target.material !== 'text')
-      ) {
+      if (record.target.material !== 'text' || target.material !== 'text') {
         return (
           record.target.element.contains(target.node) || target.element.contains(record.target.node)
         );
@@ -1091,9 +1027,8 @@ export class Cr4wler {
   }
   private choose() {
     this.nextChoice = this.time + huntProfiles[this.settings.personality].choice;
-    if (this.settings.followMouse || this.limitReached || !this.highlight) return;
-    const body = this.spider?.position ?? this.destination;
-    const focus = body;
+    if (this.following || this.limitReached || !this.highlight) return;
+    const focus = this.spider?.position ?? this.destination;
     // Use cached scan geometry for ranking. Only a bounded shortlist is remeasured.
     const shortlist = this.targets
       .filter((t) => !this.occupied(t))
@@ -1130,22 +1065,20 @@ export class Cr4wler {
       ),
     };
   }
-  /** Resolve the exact material footprint before the visible lock, never at impact. */
-  private lockCandidate() {
-    if (!this.candidate || !this.spider) return;
-    this.candidate = focusText(
-      this.candidate,
-      this.settings.personality,
-      clamp(this.spider.position.x, this.candidate.rect.left, this.candidate.rect.right),
-    );
-    this.lockedContact = this.contactFor(this.candidate);
-    this.lockedRect = DOMRect.fromRect(this.candidate.rect);
-    this.selection?.clear();
-    if (!this.candidate.material || this.candidate.material === 'text')
-      this.selection?.add(this.candidate.range);
-    this.mode = 'lock';
-    this.phaseTime = 0;
-    this.updateActivity();
+  /** Only an automatic hunt may narrow its selection before the visible lock. */
+  private lockCandidate(hunt: Approach, body: Point) {
+    const target =
+      hunt.source === 'hover'
+        ? hunt.target
+        : focusText(hunt.target, this.settings.personality, body.x);
+    this.enter({
+      ...hunt,
+      phase: 'lock',
+      target,
+      contact: this.contactFor(target),
+      bounds: DOMRect.fromRect(target.rect),
+    });
+    this.showSelection(target);
   }
   private contactFor(target: Target): Point {
     const body = this.spider?.position ?? this.destination;
@@ -1160,36 +1093,21 @@ export class Cr4wler {
     }
     return contact;
   }
-  private strike() {
-    const target = this.candidate;
-    if (!target || !fresh(target) || this.occupied(target) || !this.highlight) {
+  private strike(target: Target, contact: Point) {
+    if (this.limitReached || !this.highlight || this.occupied(target) || !fresh(target)) {
       this.cancelCandidate();
-      this.mode = 'scan';
       return;
     }
-    if (this.fragments.length >= RECORD_LIMIT) {
-      this.limitReached = true;
-      this.cancelCandidate();
-      this.updateActivity();
-      return;
-    }
+    const profile = huntProfiles[this.settings.personality];
     const id = this.nextId++;
     const body = this.spider?.position ?? this.destination;
-    const contact = this.lockedContact ?? this.contactFor(target);
     const distance = Math.max(1, Math.hypot(body.x - contact.x, body.y - contact.y));
     const record: Fragment = {
       id,
       target,
-      effect:
-        huntProfiles[this.settings.personality].effects[
-          (id - 1) % huntProfiles[this.settings.personality].effects.length
-        ],
-      strikeDuration: huntProfiles[this.settings.personality].strike,
-      strikeElapsed: 0,
-      settleDuration: huntProfiles[this.settings.personality].settle,
+      effect: profile.effects[(id - 1) % profile.effects.length]!,
       settleProgress: 0,
-      color: target.color,
-      accent: target.color,
+      sourceMasked: false,
       personality: this.settings.personality,
       impact: {
         x: contact.x - target.rect.x,
@@ -1201,41 +1119,42 @@ export class Cr4wler {
       progress: 0,
       el: null,
       clip: { left: 0, top: 0, right: innerWidth, bottom: innerHeight },
-      documentX: target.rect.x + scrollX,
-      documentY: target.rect.y + scrollY,
-      sourceWidth: target.rect.width,
-      sourceHeight: target.rect.height,
+      source: new DOMRect(
+        target.rect.x + scrollX,
+        target.rect.y + scrollY,
+        target.rect.width,
+        target.rect.height,
+      ),
       intensity: this.settings.intensity,
-      shardLimit: [16, 10, 6][this.quality.level],
+      shardLimit: ([16, 10, 6] as const)[this.quality.level],
       layoutDirty: true,
-      ...this.anchorTraits(target.element, !!target.material && target.material !== 'text'),
+      clips: [],
+      liveScroll: false,
     };
     this.fragments.push(record);
-    this.current = record;
-    this.cancelCandidate();
-    if (!target.material || target.material === 'text') this.highlight.add(target.range);
-    if (!target.material || target.material === 'text') this.pageSurfaces.mask(target.node);
+    if (this.hover?.target === target) this.hover = null;
+    this.selection?.clear();
+    this.enter({ phase: 'strike', record });
+    if (target.material === 'text') {
+      this.highlight.add(target.range);
+      this.pageSurfaces.mask(target.node);
+    }
     this.resizeObserver?.observe(target.element);
-    this.mode = 'strike';
-    this.phaseTime = 0;
-    if (this.fragments.length === RECORD_LIMIT) this.limitReached = true;
+    if (this.limitReached) this.notify();
     // Commit mask and initial projection atomically before the next paint.
     this.refreshGeometry();
   }
-  private followAvailable() {
-    return (
-      this.settings.followMouse &&
-      !this.paused &&
-      !this.hidden &&
-      !this.blurred &&
-      !this.reduced.matches
-    );
+  private get following() {
+    return this.settings.followMouse && !this.touchOnly.matches;
   }
-  private stopEdge() {
-    this.edgeDirection = this.edgeProximity = this.edgeVelocity = 0;
-    this.edgeSince = this.edgeStarted = this.edgeDistance = 0;
-    this.edgeScroller = null;
-    if (this.host) this.host.dataset.edgeVelocity = '0.0';
+  private followAvailable() {
+    return this.following && !this.paused && !this.hidden && !this.blurred && !this.reduced.matches;
+  }
+  private get edgeDirection() {
+    return this.edge?.direction ?? 0;
+  }
+  private get edgeVelocity() {
+    return this.edge?.velocity ?? 0;
   }
   private clearFollowIntent(preserveCandidate = false) {
     this.pointerActive = this.pointerDirty = this.pointerMoved = false;
@@ -1243,10 +1162,9 @@ export class Cr4wler {
     this.pointerAt = this.pointerSpeed = 0;
     this.pointerSafe = false;
     this.ownScroll = null;
-    this.edgeExhausted = false;
-    this.edgeAnchor = null;
-    this.stopEdge();
-    if (!preserveCandidate && this.candidateSource === 'hover') this.cancelCandidate();
+    this.edgeRest = this.edge = null;
+    if (!preserveCandidate && 'source' in this.hunt && this.hunt.source === 'hover')
+      this.cancelCandidate();
     if (!this.candidate) this.selection?.clear();
     this.updateActivity();
   }
@@ -1259,8 +1177,9 @@ export class Cr4wler {
     this.manualAnchor = { ...this.pointer };
     this.updateActivity();
   }
-  private edgeZone() {
-    const { top, bottom } = this.edgeBounds;
+  private edgeZone(rect?: DOMRect | null) {
+    const top = Math.max(0, rect?.top ?? 0);
+    const bottom = Math.min(innerHeight, rect?.bottom ?? innerHeight);
     const zone = Math.min(84, Math.max(24, (bottom - top) * 0.1));
     if (this.pointer.y < top + zone)
       return { direction: -1, proximity: 1 - (this.pointer.y - top) / zone };
@@ -1328,110 +1247,87 @@ export class Cr4wler {
     }
     const rect =
       scrolling === document.scrollingElement ? null : scrolling?.getBoundingClientRect();
-    this.edgeBounds = {
-      top: Math.max(0, rect?.top ?? 0),
-      bottom: Math.min(innerHeight, rect?.bottom ?? innerHeight),
-    };
-    const zone = this.edgeZone();
-    if (
-      !hit ||
-      !scrolling ||
-      !zone.direction ||
-      !this.followAvailable() ||
-      this.current ||
-      this.settling
-    ) {
-      this.stopEdge();
-      if (!zone.direction) this.edgeExhausted = false;
+    const { direction, proximity } = this.edgeZone(rect);
+    if (!direction) this.edgeRest = null;
+    if (!hit || !scrolling || !direction || this.current || this.settling) {
+      this.edge = null;
       return;
     }
-    if (this.edgeExhausted) {
+    if (this.edgeRest) {
       if (
         !freshPointer ||
-        !this.edgeAnchor ||
-        Math.hypot(this.pointer.x - this.edgeAnchor.x, this.pointer.y - this.edgeAnchor.y) < 16
+        Math.hypot(this.pointer.x - this.edgeRest.x, this.pointer.y - this.edgeRest.y) < 16
       )
         return;
-      this.edgeExhausted = false;
+      this.edgeRest = null;
     }
-    if (zone.direction !== this.edgeDirection || scrolling !== this.edgeScroller) {
-      if (!freshPointer) return;
-      this.stopEdge();
-      this.edgeDirection = zone.direction;
-      this.edgeScroller = scrolling;
-      this.edgeSince = performance.now();
+    if (this.edge?.direction !== direction || this.edge.scroller !== scrolling) {
+      if (!freshPointer) {
+        this.edge = null;
+        return;
+      }
+      this.edge = {
+        scroller: scrolling,
+        direction,
+        proximity,
+        since: performance.now(),
+        started: 0,
+        distance: 0,
+        velocity: 0,
+      };
     }
-    this.edgeProximity = clamp(zone.proximity, 0, 1);
+    this.edge.proximity = clamp(proximity, 0, 1);
   }
   private scrollEdge(dt: number) {
-    if (this.edgeDirection && performance.now() - this.pointerAt > 3000) {
-      this.clearFollowIntent();
-      return;
-    }
-    if (
-      !this.pointerActive ||
-      !this.followAvailable() ||
-      !this.edgeDirection ||
-      this.edgeExhausted ||
-      !this.edgeScroller?.isConnected ||
-      performance.now() - this.pointerAt > 3000 ||
-      this.current ||
-      this.settling
-    ) {
-      this.stopEdge();
+    const edge = this.edge;
+    if (!edge) return;
+    const now = performance.now();
+    if (now - this.pointerAt > 3000) return this.clearFollowIntent();
+    const { scroller, direction } = edge;
+    if (!scroller.isConnected || this.current || this.settling || !this.followAvailable()) {
+      this.edge = null;
       return;
     }
     if (this.mode === 'recover') {
-      this.edgeVelocity = 0;
+      edge.velocity = 0;
       return;
     }
-    const now = performance.now();
-    if (now - this.edgeSince < 240) return;
-    if (!this.edgeStarted) this.edgeStarted = now;
-    const scrolling = this.edgeScroller;
+    if (now - edge.since < 240) return;
+    edge.started ||= now;
     const room =
-      this.edgeDirection < 0
-        ? scrolling.scrollTop
-        : Math.max(0, scrolling.scrollHeight - scrolling.clientHeight - scrolling.scrollTop);
-    // One deliberate edge visit is bounded in both time and distance. Re-arm by
-    // leaving/re-entering, or moving at least 16px after the edge crawl rests.
-    if (room < 1 || now - this.edgeStarted >= 6000 || this.edgeDistance >= 1800) {
-      this.stopEdge();
-      this.edgeExhausted = true;
-      this.edgeAnchor = { ...this.pointer };
-      this.updateActivity();
+      direction < 0
+        ? scroller.scrollTop
+        : scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop;
+    // Leave the edge or move at least 16px before starting another bounded visit.
+    if (room < 1 || now - edge.started >= 6000 || edge.distance >= 1800) {
+      this.edge = null;
+      this.edgeRest = this.pointer;
       return;
     }
-    const desired = this.edgeDirection * 440 * this.edgeProximity * this.edgeProximity;
-    this.edgeVelocity += (desired - this.edgeVelocity) * (1 - Math.exp(-dt * 7));
-    const distance =
-      this.edgeDirection *
-      Math.min(Math.abs(this.edgeVelocity * dt), room, 1800 - this.edgeDistance);
-    const before = scrolling.scrollTop;
-    // Explicit instant scrolling cannot queue browser smooth-scroll animations.
-    scrolling.scrollBy({ top: distance, left: 0, behavior: 'instant' });
-    this.ownScroll = { target: scrolling, top: scrolling.scrollTop, left: scrolling.scrollLeft };
-    this.edgeDistance += Math.abs(scrolling.scrollTop - before);
-    if (scrolling.scrollTop !== before) {
+    const desired = direction * 440 * edge.proximity ** 2;
+    edge.velocity += (desired - edge.velocity) * (1 - Math.exp(-dt * 7));
+    const distance = direction * Math.min(Math.abs(edge.velocity * dt), room, 1800 - edge.distance);
+    const before = scroller.scrollTop;
+    scroller.scrollBy({ top: distance, left: 0, behavior: 'instant' });
+    this.ownScroll = { target: scroller, top: scroller.scrollTop, left: scroller.scrollLeft };
+    edge.distance += Math.abs(scroller.scrollTop - before);
+    if (scroller.scrollTop !== before) {
       this.scheduleGeometry();
       this.pointerDirty = true;
     }
   }
-  private selectCandidate(target: Target, source: 'hover' | 'autonomous') {
-    this.candidate = target;
-    this.candidateIntent = target;
-    this.lockedContact = null;
-    this.lockedRect = null;
-    this.candidateSource = source;
-    this.candidateAt = performance.now();
-    this.candidateAge = 0;
-    this.phaseTime = 0;
-    this.mode = 'notice';
+  private showSelection(target: Target | null) {
+    if (!this.selection) return;
+    const range = target?.material === 'text' ? target.range : null;
+    if (range ? this.selection.has(range) : !this.selection.size) return;
+    this.selection.clear();
+    if (range) this.selection.add(range);
+  }
+  private selectCandidate(target: Target, source: Approach['source']) {
+    this.enter({ phase: 'notice', target, source, age: 0 });
     this.surface = this.detectSurface(target.element);
     this.targetDestination(target);
-    this.selection?.clear();
-    if (!target.material || target.material === 'text') this.selection?.add(target.range);
-    this.updateActivity();
+    this.showSelection(target);
   }
   private updateHover() {
     if (!this.pointerActive || !this.followAvailable()) return;
@@ -1444,67 +1340,41 @@ export class Cr4wler {
       // Our dock is a control surface. Moving onto Pause must not abandon the
       // hunt before the button can freeze its clock.
       if (hit === this.host) {
-        this.stopEdge();
+        this.edge = null;
         return;
       }
-      const safe = hit instanceof HTMLElement && (eligible(hit) || materialEligible(hit));
+      const safe = hit instanceof HTMLElement && materialEligible(hit);
       this.pointerSafe = safe;
       this.updateEdgeIntent(freshPointer, safe ? hit : null);
       // Resolve the exact hit before checking occupancy: destroyed text must not
       // redirect attention to another nearby, still-available range.
       const hitTarget =
         safe && !this.edgeDirection
-          ? targetAtPoint(this.pointerIntent.x, this.pointerIntent.y, () => true)
+          ? targetAtPoint(this.pointerIntent.x, this.pointerIntent.y, this.settings.personality)
           : null;
       const resolved = hitTarget && !this.occupied(hitTarget) ? hitTarget : null;
       const previous = this.hover;
       if (!resolved) {
         this.hover = null;
         this.cancelCandidate();
+      } else if (!previous || !sameTarget(previous.target, resolved)) {
+        this.cancelCandidate();
+        this.hover = { target: resolved, at: performance.now(), anchor: this.pointerIntent };
       } else {
-        const same =
-          previous?.target.element === resolved.element && previous.target.node === resolved.node;
-        // Preserve one line while traversing its element; a distant line is fresh intent.
-        const rect = previous && targetRect(previous.target);
-        const close =
-          rect &&
+        // The hit already measured this range. Reuse the measurement, not a second layout read.
+        previous.target.rect = resolved.rect;
+        if (
+          !this.candidate &&
           Math.hypot(
-            Math.max(rect.left - this.pointerIntent.x, 0, this.pointerIntent.x - rect.right),
-            Math.max(rect.top - this.pointerIntent.y, 0, this.pointerIntent.y - rect.bottom),
-          ) === 0;
-        const target = same && close && valid(previous!.target) ? previous!.target : resolved;
-        target.rect = targetRect(target);
-        if (!same || !close) {
-          this.scanRevision++;
-          this.hover = { target, at: performance.now(), anchor: { ...this.pointerIntent } };
-          // New attention cancels any uncommitted hunt before it can strike.
-          if (this.candidate && this.candidateIntent !== target) this.cancelCandidate();
-        } else {
-          this.hover = previous;
-          // Passing over a long line must offer the same short spatial stability
-          // as passing over several elements. Jitter never resets this clock.
-          if (
-            !this.candidate &&
-            previous &&
-            Math.hypot(
-              this.pointerIntent.x - previous.anchor.x,
-              this.pointerIntent.y - previous.anchor.y,
-            ) > 8
-          ) {
-            previous.at = performance.now();
-            previous.anchor = { ...this.pointerIntent };
-          }
+            this.pointerIntent.x - previous.anchor.x,
+            this.pointerIntent.y - previous.anchor.y,
+          ) > 8
+        ) {
+          previous.at = performance.now();
+          previous.anchor = this.pointerIntent;
         }
       }
-      this.selection?.clear();
-      const selection = this.current ? null : (this.candidate ?? this.hover?.target);
-      if (
-        selection &&
-        (!selection.material || selection.material === 'text') &&
-        !this.occupied(selection)
-      )
-        this.selection?.add(selection.range);
-      this.updateActivity();
+      this.showSelection(this.current ? null : (this.hover?.target ?? null));
     }
     const intent = this.hover;
     if (
@@ -1513,10 +1383,10 @@ export class Cr4wler {
       this.mode === 'recover' ||
       this.limitReached ||
       !this.highlight ||
+      this.candidate === intent.target ||
       this.occupied(intent.target)
     )
       return;
-    if (this.candidateIntent === intent.target) return;
     if (
       performance.now() - intent.at < profile.hoverDwell * 1000 ||
       performance.now() - this.hoverCommittedAt < profile.retarget * 1000
@@ -1529,74 +1399,31 @@ export class Cr4wler {
     this.hoverCommittedAt = performance.now();
     this.selectCandidate(intent.target, 'hover');
   }
+  private activityText() {
+    const count = this.fragments.length;
+    const bites = `${count} ${count === 1 ? 'bite' : 'bites'} ·`;
+    if (this.limitReached) return `${bites} ${dockCopy.limit}`;
+    if (this.paused) return `${bites} ${dockCopy.paused}`;
+    if (this.reduced.matches) return dockCopy.quiet;
+    if (!this.highlight) return dockCopy.unavailable;
+    if (this.edgeVelocity) return dockCopy.edge;
+    const phase = this.mode === 'aftermath' ? 'scan' : this.mode;
+    if (phase !== 'scan') return this.activityVoice(phase, this.settings.personality);
+    if (this.following) return `${bites} ${dockCopy.following}`;
+    return this.activityVoice('scan', this.settings.personality);
+  }
   private updateActivity() {
-    this.notify();
-    if (this.host) {
-      const status = this.status();
-      this.host.dataset.phase = status.phase;
-      this.host.dataset.fragments = String(status.fragments);
-      this.host.dataset.visibleFragments = String(status.visibleFragments);
-      this.host.dataset.recordLimitReached = String(status.recordLimitReached);
-      this.host.dataset.followMouse = String(this.settings.followMouse);
-      const profile = huntProfiles[this.settings.personality];
-      if (status.phase !== this.reportedPhase) {
-        this.reportedPhase = status.phase ?? '';
-        this.phaseChangedAt = performance.now();
-      }
-      this.host.dataset.phaseChangedAt = this.phaseChangedAt.toFixed(1);
-      this.host.dataset.candidate = this.candidate ? targetIdentity(this.candidate) : '';
-      this.host.dataset.candidateSource = this.candidateSource;
-      this.host.dataset.candidateAt = this.candidateAt.toFixed(1);
-      this.host.dataset.hoverTarget = this.hover ? targetIdentity(this.hover.target) : '';
-      this.host.dataset.hoverIntentAt = this.hover?.at.toFixed(1) ?? '';
-      this.host.dataset.hoverDwellMs = String(profile.hoverDwell * 1000);
-      this.host.dataset.lockMs = String(profile.lock * 1000);
-      this.host.dataset.anticipationMs = String(profile.anticipation * 1000);
-      this.host.dataset.settleMs = String(profile.settle * 1000);
-      this.host.dataset.strikeMs = String(profile.strike * 1000);
-      this.host.dataset.strikeRecord = this.current ? String(this.current.id) : '';
-      this.host.dataset.strikeTarget = this.current ? targetIdentity(this.current.target) : '';
-      this.host.dataset.edgeVelocity = this.edgeVelocity.toFixed(1);
-      this.host.dataset.edgeState = this.manualAnchor
-        ? 'manual'
-        : this.edgeExhausted
-          ? 'rest'
-          : this.edgeDirection
-            ? this.edgeVelocity
-              ? 'scrolling'
-              : 'dwell'
-            : 'idle';
-      this.host.dataset.edgeDirection = String(this.edgeDirection);
-      this.host.dataset.pointerActive = String(this.pointerActive);
-      this.host.dataset.personality = this.settings.personality;
-    }
-    if (!this.activity) return;
-    const voice = (activity: Parameters<typeof this.activityVoice>[0]) =>
-      this.activityVoice(activity, this.settings.personality);
-    const activity = this.limitReached
-      ? `${this.fragments.length} ${dockCopy.limit}`
-      : this.paused
-        ? `${this.fragments.length} ${dockCopy.paused}`
-        : this.reduced.matches
-          ? dockCopy.quiet
-          : !this.highlight
-            ? dockCopy.unavailable
-            : this.edgeVelocity
-              ? dockCopy.edge
-              : this.mode === 'recover' ||
-                  this.mode === 'arrive' ||
-                  this.mode === 'lock' ||
-                  this.mode === 'prepare' ||
-                  this.mode === 'settle' ||
-                  this.mode === 'strike'
-                ? voice(this.mode)
-                : this.candidate
-                  ? voice(this.mode === 'notice' ? 'notice' : 'investigate')
-                  : this.settings.followMouse && !this.touchOnly.matches
-                    ? `${this.fragments.length} ${dockCopy.following}`
-                    : `${this.fragments.length} marks · ${voice('scan')}`;
-    const type = spiderTypes[this.settings.personality];
-    this.activity.textContent = `${type.cue} ${this.settings.personality[0].toUpperCase() + this.settings.personality.slice(1)} · ${activity}`;
+    if (!this.host || !this.activity) return;
+    const { personality } = this.settings;
+    const { dataset } = this.host;
+    const phase = this.phase;
+    if (dataset.phase !== phase) dataset.phase = phase;
+    if (dataset.personality !== personality) dataset.personality = personality;
+    const count = String(this.fragments.length);
+    if (dataset.fragments !== count) dataset.fragments = count;
+    const name = personality.charAt(0).toUpperCase() + personality.slice(1);
+    const message = `${spiderTypes[personality].cue} ${name} · ${this.activityText()}`;
+    if (this.activity.textContent !== message) this.activity.textContent = message;
   }
   /** At most nine local hit tests per navigation frame; no document scan. */
   private recoveryLanding(anchor: Point): Point {
@@ -1633,33 +1460,20 @@ export class Cr4wler {
   }
   private beginRecovery(delta: Point) {
     if (!this.spider || this.spider.recovering || this.mode === 'recover') return;
-    this.cancelCandidate();
-    this.hover = null;
-    this.selection?.clear();
-    this.finishSettling();
-    if (this.current) {
-      // Finish the already committed mark in place; release its offscreen contact.
-      this.current.progress = 1;
-      this.current.settleProgress = 1;
-      paint(this.current);
-      this.current = null;
-    }
-    this.mode = 'recover';
-    this.phaseTime = 0;
+    this.interruptHunt('recover');
     this.invalidateScan();
     this.nextChoice = this.time + 0.12;
     const p = this.spider.position;
     this.destination = this.recoveryLanding({ x: p.x, y: p.y + Math.sign(delta.y) * 90 });
     this.spider.recover(this.destination, this.paused || this.reduced.matches);
-    this.updateActivity();
   }
   private candidateFresh() {
     if (!this.candidate || !this.targetFresh(this.candidate)) return false;
-    const a = this.lockedRect,
-      b = this.candidate.rect;
+    if (!('bounds' in this.hunt)) return true;
+    const a = this.hunt.bounds,
+      b = this.hunt.target.rect;
     // Moving/reflowing a locked footprint requires a new investigation.
     return (
-      !a ||
       Math.max(
         Math.abs(a.x - b.x),
         Math.abs(a.y - b.y),
@@ -1668,57 +1482,81 @@ export class Cr4wler {
       ) <= 0.5
     );
   }
+  private approach(hunt: Approach, spider: Spider, dt: number): Aim {
+    if (!this.candidateFresh()) {
+      this.cancelCandidate();
+      return {};
+    }
+    this.targetDestination(hunt.target);
+    const profile = huntProfiles[this.settings.personality];
+    const body = spider.position;
+    hunt.age += dt;
+    switch (hunt.phase) {
+      case 'notice':
+        if (this.phaseTime >= profile.notice) this.enter({ ...hunt, phase: 'investigate' });
+        break;
+      case 'investigate': {
+        if (spider.recovering || hunt.age <= profile.approachMin) break;
+        const feral = this.settings.personality === 'feral';
+        const reach = hunt.age > profile.approachMax ? (feral ? 48 : 105) : feral ? 26 : 55;
+        if (Math.hypot(body.x - this.destination.x, body.y - this.destination.y) < reach)
+          this.lockCandidate(hunt, body);
+        break;
+      }
+      case 'lock':
+        if (this.phaseTime >= profile.lock) this.enter({ ...hunt, phase: 'prepare' });
+        break;
+      case 'prepare':
+        if (this.phaseTime >= profile.anticipation) {
+          this.strike(hunt.target, hunt.contact);
+          return {};
+        }
+        break;
+      default:
+        hunt satisfies never;
+    }
+    const next = this.hunt;
+    const colors = this.palette();
+    const color = colors[(this.nextId - 1) % colors.length]!;
+    if (!('contact' in next))
+      return {
+        selector: {
+          rect: hunt.target.rect,
+          phase: 'scan',
+          progress: Math.min(hunt.age / profile.approachMin, 1),
+          color,
+        },
+      };
+    const { phase, contact, target } = next;
+    const duration = phase === 'lock' ? profile.lock : profile.anticipation;
+    return {
+      selector: {
+        rect: target.rect,
+        phase,
+        progress: Math.min(this.phaseTime / duration, 1),
+        aim: contact,
+        color,
+      },
+      grip:
+        phase === 'prepare'
+          ? {
+              point: {
+                x: contact.x + (body.x - contact.x) * 0.16,
+                y: contact.y + (body.y - contact.y) * 0.16,
+              },
+              progress: 0,
+              color,
+            }
+          : undefined,
+    };
+  }
   private finishSettling() {
     if (!this.settling) return;
     this.settling.settleProgress = 1;
     paint(this.settling);
     this.settling = null;
   }
-  private frame = (now: number) => {
-    this.raf = 0;
-    if (!this.host || !this.spider || this.hidden) return;
-    // Every surface read in this frame uses one clock, including after physics
-    // time advances. Otherwise the polling boundary can be crossed twice.
-    const surfaceTime = this.time;
-    // CSS animation fallback shares the same read phase as event invalidations.
-    if (!this.paused && !this.reduced.matches && this.time >= this.nextBoundsCheck) {
-      this.nextBoundsCheck = this.time + 0.15;
-      this.boundsRevision++;
-      // Owned material snapshots also need the CSS-animation safety fallback.
-      if (this.fragments.some((record) => record.sourceMasked)) this.geometryDirty = true;
-      if (this.pointerActive) this.pointerDirty = true;
-    }
-    this.readSurfaces(surfaceTime);
-    if (this.resizeDirty) {
-      this.resizeDirty = false;
-      this.resize();
-    }
-    if (this.geometryDirty) this.refreshGeometry();
-    if (this.paused && !this.reduced.matches) return;
-    if (!this.host.isConnected) {
-      this.restore();
-      return;
-    }
-    const elapsed = Math.max(0, (now - this.previous) / 1000);
-    const dt = Math.min(elapsed, 0.033);
-    if (!this.reduced.matches) this.quality.sample(elapsed * 1000);
-    const strikeAtFrameStart = this.current;
-    this.previous = now;
-    const quiet = this.reduced.matches;
-    if (!quiet && !this.paused) {
-      this.time += dt;
-      this.phaseTime += dt;
-    }
-    if (
-      !quiet &&
-      !this.paused &&
-      !this.limitReached &&
-      !this.settings.followMouse &&
-      this.time >= this.nextScan &&
-      !this.scanning
-    )
-      void this.scan();
-    const profile = huntProfiles[this.settings.personality];
+  private navigate(spider: Spider, dt: number) {
     const externalDelta = this.takeSurfaceDelta();
     const pageMoving = this.pageMotionPending;
     this.pageMotionPending = false;
@@ -1726,8 +1564,6 @@ export class Cr4wler {
     // Programmatic scroll, scrollbar drags and browser navigation yield just like wheel/touch.
     if (
       (externalDelta.x || externalDelta.y) &&
-      !quiet &&
-      !this.paused &&
       !(
         this.pointerActive &&
         this.pointerMoved &&
@@ -1736,242 +1572,181 @@ export class Cr4wler {
       )
     )
       this.manualNavigation(false);
-    let surfaceDelta = externalDelta;
-    let grip: SpiderOptions['grip'];
-    let selector: SpiderOptions['selector'];
-    if (!quiet && !this.paused) {
+    const scrolling = !!this.edgeVelocity;
+    this.updateHover();
+    this.scrollEdge(dt);
+    if (scrolling !== !!this.edgeVelocity) this.updateActivity();
+    const ownDelta = this.takeSurfaceDelta();
+    const surfaceDelta = { x: externalDelta.x + ownDelta.x, y: externalDelta.y + ownDelta.y };
+    if (this.geometryDirty) this.refreshGeometry();
+    const surfaces = this.pageSurfaces.update(
+      this.time,
+      this.boundsRevision,
+      spider,
+      this.destination,
+    );
+    if (
+      spider.needsRecovery(surfaceDelta, surfaces) ||
+      (!spider.recovering && this.current && !this.targetFresh(this.current.target))
+    )
+      this.beginRecovery(surfaceDelta);
+    if (
+      this.mode === 'recover' &&
+      spider.recovering &&
+      (pageMoving || surfaceDelta.x || surfaceDelta.y)
+    ) {
+      const landing = spider.recoveryLanding ?? this.destination;
+      // Scroll changes the intention, never the route clock. Nested motion keeps
+      // the same viewport landing and only rechecks its local obstruction.
+      this.destination = this.recoveryLanding({
+        x: landing.x + surfaceDelta.x * 0.18,
+        y: landing.y + surfaceDelta.y * 0.18,
+      });
+      spider.retargetRecovery(this.destination);
+    }
+    if (this.mode === 'recover' && !spider.recovering) {
+      this.enter({ phase: 'scan' });
+      this.nextScan = this.time;
       this.updateHover();
-      this.scrollEdge(dt);
-      const ownDelta = this.takeSurfaceDelta();
-      surfaceDelta = { x: externalDelta.x + ownDelta.x, y: externalDelta.y + ownDelta.y };
-      if (this.geometryDirty) this.refreshGeometry();
-      if (
-        this.spider.needsRecovery(surfaceDelta, this.readSurfaces(surfaceTime)) ||
-        (!this.spider.recovering && this.current && !this.targetFresh(this.current.target))
-      )
-        this.beginRecovery(surfaceDelta);
-      if (
-        this.mode === 'recover' &&
-        this.spider.recovering &&
-        (pageMoving || surfaceDelta.x || surfaceDelta.y)
-      ) {
-        const landing = this.spider.recoveryLanding ?? this.destination;
-        // Scroll changes the intention, never the route clock. Nested motion keeps
-        // the same viewport landing and only rechecks its local obstruction.
-        this.destination = this.recoveryLanding({
-          x: landing.x + surfaceDelta.x * 0.18,
-          y: landing.y + surfaceDelta.y * 0.18,
-        });
-        this.spider.retargetRecovery(this.destination);
-      }
-      if (this.mode === 'recover' && !this.spider.recovering) {
-        this.mode = 'scan';
-        this.phaseTime = 0;
-        this.nextScan = this.time;
-        this.updateHover();
-        this.updateActivity();
-      }
-      if (this.mode === 'arrive' && this.phaseTime > profile.arrive) {
-        this.mode = 'scan';
-        this.phaseTime = 0;
-        this.updateActivity();
-      }
-      if (this.mode === 'aftermath' && this.phaseTime > profile.rest) {
-        this.mode = 'scan';
-        this.phaseTime = 0;
-        this.updateActivity();
-      }
-      if (this.mode === 'scan' && !this.candidate && !this.limitReached) {
-        if (this.settings.followMouse) {
-          // Let the physical silk arrival finish before freezing a follow-mode
-          // resting destination; short decision clocks otherwise stop it near the top.
-          if (!this.hover && this.spider.settled) this.destination = { ...this.spider.position };
-        } else if (this.phaseTime > profile.choice && this.time >= this.nextChoice) this.choose();
-      }
-      if (this.candidate) {
-        if (!this.candidateFresh()) this.cancelCandidate();
-        else this.targetDestination(this.candidate);
-      }
-      const candidate = this.candidate;
-      if (candidate) {
-        this.candidateAge += dt;
-        if (this.mode === 'notice' && this.phaseTime >= profile.notice) {
-          this.mode = 'investigate';
-          this.phaseTime = 0;
-          this.updateActivity();
-        }
-        if (
-          this.mode === 'investigate' &&
-          !this.spider.recovering &&
-          this.candidateAge > profile.approachMin &&
-          (Math.hypot(
-            this.spider.position.x - this.destination.x,
-            this.spider.position.y - this.destination.y,
-          ) < (this.settings.personality === 'feral' ? 26 : 55) ||
-            (this.candidateAge > profile.approachMax &&
-              Math.hypot(
-                this.spider.position.x - this.destination.x,
-                this.spider.position.y - this.destination.y,
-              ) < (this.settings.personality === 'feral' ? 48 : 105)))
-        ) {
-          this.lockCandidate();
-        }
-        if (this.mode === 'lock' && this.phaseTime >= profile.lock) {
-          this.mode = 'prepare';
-          this.phaseTime = 0;
-          this.updateActivity();
-        }
-        if (this.mode === 'prepare' && this.phaseTime >= profile.anticipation) this.strike();
-        else {
-          const exact = this.candidate!;
-          const locked = this.mode === 'lock' || this.mode === 'prepare';
-          selector = {
-            rect: exact.rect,
-            progress:
-              this.mode === 'prepare'
-                ? clamp(this.phaseTime / profile.anticipation, 0, 1)
-                : locked
-                  ? clamp(this.phaseTime / profile.lock, 0, 1)
-                  : clamp(this.candidateAge / profile.approachMin, 0, 1),
-            phase: this.mode === 'prepare' ? 'prepare' : locked ? 'lock' : 'scan',
-            aim: locked ? (this.lockedContact ?? undefined) : undefined,
-            color: this.palette()[(this.nextId - 1) % 5],
-          };
-          if (this.mode === 'prepare' && this.lockedContact) {
-            const body = this.spider.position;
-            grip = {
-              point: {
-                x: this.lockedContact.x + (body.x - this.lockedContact.x) * 0.16,
-                y: this.lockedContact.y + (body.y - this.lockedContact.y) * 0.16,
-              },
-              progress: 0,
-              color: selector.color,
-            };
-          }
-        }
-      }
-      if (this.settling) {
-        const record = this.settling;
-        record.strikeElapsed += elapsed;
-        record.settleProgress = clamp(
-          (record.strikeElapsed - record.strikeDuration) / record.settleDuration,
-          0,
-          1,
-        );
-        if (!this.targetFresh(record.target)) record.settleProgress = 1;
-        paint(record);
-        if (!this.candidate && !this.current) {
-          selector = {
-            rect: record.target.rect,
-            progress: record.settleProgress,
-            phase: 'settle',
-            aim: {
-              x: record.target.rect.x + (record.impact?.x ?? 0),
-              y: record.target.rect.y + (record.impact?.y ?? 0),
-            },
-            color: record.color,
-          };
-        }
-        if (record.settleProgress === 1) {
-          this.settling = null;
-          if (this.mode === 'settle') {
-            this.mode = 'aftermath';
-            this.phaseTime = 0;
-            this.updateActivity();
-          }
-        }
-      }
-      if (this.current) {
-        const record = this.current;
-        this.targetDestination(record.target);
-        // Physics uses capped dt; an atomic strike uses elapsed foreground time so
-        // a slow frame cannot stretch the promised 180–420ms interruption window.
-        if (record === strikeAtFrameStart) record.strikeElapsed += elapsed;
-        record.progress = clamp(record.strikeElapsed / record.strikeDuration, 0, 1);
-        place(record);
-        selector = {
+    }
+    return { surfaceDelta, pageMoving };
+  }
+
+  private advanceHunt(spider: Spider, dt: number, elapsed: number, pointerAge: number): Aim {
+    const profile = huntProfiles[this.settings.personality];
+    if (
+      (this.mode === 'arrive' && this.phaseTime > profile.arrive) ||
+      (this.mode === 'aftermath' && this.phaseTime > profile.rest)
+    )
+      this.enter({ phase: 'scan' });
+    if (this.mode === 'scan' && !this.limitReached) {
+      if (this.following) {
+        // Let the silk arrival finish before freezing a resting destination.
+        if (!this.hover && spider.settled) this.destination = spider.position;
+      } else if (this.phaseTime > profile.choice && this.time >= this.nextChoice) this.choose();
+    }
+    const aim: Aim = 'target' in this.hunt ? this.approach(this.hunt, spider, dt) : {};
+    // The last bite can settle while the spider investigates a new word.
+    if (this.settling) {
+      const record = this.settling;
+      record.settleProgress = this.targetFresh(record.target)
+        ? Math.min(1, record.settleProgress + elapsed / huntProfiles[record.personality].settle)
+        : 1;
+      paint(record);
+      if (!this.candidate && !this.current) {
+        aim.selector = {
           rect: record.target.rect,
-          progress: record.progress,
-          phase: 'strike',
-          aim: this.strikeGrip(record)?.point,
-          color: record.color,
+          progress: record.settleProgress,
+          phase: 'settle',
+          aim: {
+            x: record.target.rect.x + record.impact.x,
+            y: record.target.rect.y + record.impact.y,
+          },
+          color: record.target.color,
         };
-        grip = this.strikeGrip(record);
-        if (record.progress === 1) {
-          this.finishSettling();
-          this.settling = record;
-          record.strikeElapsed = record.strikeDuration;
-          this.current = null;
-          this.mode = 'settle';
-          this.phaseTime = 0;
-          this.updateHover();
-          grip = undefined;
-          selector = this.candidate
-            ? { rect: this.candidate.rect, progress: 0, phase: 'scan', color: this.palette()[0] }
-            : undefined;
-          this.updateActivity();
-        }
       }
-      // Queue latest attention while the committed selector finishes in <=420ms.
-      if (
-        this.mode !== 'recover' &&
-        !this.current &&
-        !this.candidate &&
-        this.hover &&
-        !this.occupied(this.hover.target)
-      ) {
-        const target = this.hover.target;
-        selector = { rect: target.rect, progress: 0, phase: 'scan', color: this.palette()[0] };
-      }
-      if (
-        this.pointerActive &&
-        this.pointerSafe &&
-        (this.hover || this.edgeDirection) &&
-        this.followAvailable() &&
-        !this.candidate &&
-        !this.current &&
-        !this.settling &&
-        !['arrive', 'recover'].includes(this.mode) &&
-        performance.now() - this.pointerAt < 900
-      ) {
-        if (this.hover) this.targetDestination(this.hover.target);
-        else
-          this.destination = {
-            x: clamp(this.pointerIntent.x - 65, 200, Math.max(200, innerWidth - 200)),
-            y: clamp(this.pointerIntent.y - 65, 200, Math.max(200, innerHeight - 200)),
-          };
+      if (record.settleProgress === 1) {
+        this.settling = null;
+        if (this.mode === 'settle') this.enter({ phase: 'aftermath' });
       }
     }
-    const destination = quiet
-      ? { x: innerWidth * 0.72, y: Math.min(140, innerHeight * 0.3) }
-      : this.destination;
-    const spiderOptions: SpiderOptions = {
+    if (this.current) {
+      const record = this.current;
+      this.targetDestination(record.target);
+      record.progress = Math.min(1, this.phaseTime / huntProfiles[record.personality].strike);
+      place(record);
+      if (record.progress < 1) {
+        const grip = this.strikeGrip(record);
+        return {
+          grip,
+          selector: {
+            rect: record.target.rect,
+            progress: record.progress,
+            phase: 'strike',
+            aim: grip.point,
+            color: record.target.color,
+          },
+        };
+      }
+      this.finishSettling();
+      this.settling = record;
+      this.enter({ phase: 'settle' });
+      this.updateHover();
+    } else if (this.mode === 'recover' || this.candidate) return aim;
+    // A completed strike may have handed off to a waiting hover.
+    const next =
+      this.candidate ??
+      (this.hover && !this.occupied(this.hover.target) ? this.hover.target : null);
+    if (next)
+      aim.selector = { rect: next.rect, progress: 0, phase: 'scan', color: this.palette()[0] };
+    if (
+      this.pointerActive &&
+      this.pointerSafe &&
+      (this.hover || this.edgeDirection) &&
+      this.followAvailable() &&
+      !this.settling &&
+      this.mode !== 'arrive' &&
+      pointerAge < 900
+    ) {
+      if (this.hover) this.targetDestination(this.hover.target);
+      else
+        this.destination = {
+          x: clamp(this.pointerIntent.x - 65, 200, Math.max(200, innerWidth - 200)),
+          y: clamp(this.pointerIntent.y - 65, 200, Math.max(200, innerHeight - 200)),
+        };
+    }
+    return aim;
+  }
+
+  private frame = (now: number) => {
+    this.raf = 0;
+    if (!this.host || !this.spider || this.hidden) return;
+    const resting = this.paused || this.reduced.matches;
+    if (!resting && this.time >= this.nextBoundsCheck) {
+      this.nextBoundsCheck = this.time + 0.15;
+      this.boundsRevision++;
+      // Owned material snapshots also need the CSS-animation safety fallback.
+      if (this.fragments.some((record) => record.sourceMasked)) this.geometryDirty = true;
+      if (this.pointerActive) this.pointerDirty = true;
+    }
+    if (this.resizeDirty) {
+      this.resizeDirty = false;
+      this.resize();
+    }
+    if (this.geometryDirty) this.refreshGeometry();
+    if (!this.host.isConnected) {
+      this.restore();
+      return;
+    }
+    if (resting) return this.drawResting(this.spider);
+    const elapsed = Math.max(0, (now - this.previous) / 1000);
+    const dt = Math.min(elapsed, 0.033);
+    this.quality.sample(elapsed * 1000);
+    this.previous = now;
+    this.time += dt;
+    // A committed strike takes 180–420 ms of foreground time, even on a slow
+    // frame. Cap physical motion and preparation to avoid skipping the pose.
+    this.phaseTime += this.current ? elapsed : dt;
+    if (!this.limitReached && !this.following && this.time >= this.nextScan && !this.scanning)
+      void this.scan();
+    const { surfaceDelta, pageMoving } = this.navigate(this.spider, dt);
+    const pointerAge = Math.max(0, performance.now() - this.pointerAt);
+    const { selector, grip } = this.advanceHunt(this.spider, dt, elapsed, pointerAge);
+    const attention =
+      this.pointerActive && (this.hover || pointerAge < 900) ? this.pointer : undefined;
+    this.spider.update(dt, this.destination, {
       ...this.settings,
-      reducedMotion: quiet,
+      reducedMotion: false,
       quality: this.quality.level,
-      descending: !quiet && this.mode === 'arrive',
+      descending: this.mode === 'arrive',
       grip,
       selector,
       surface: this.surface,
-      pointer:
-        this.pointerActive && (this.hover || performance.now() - this.pointerAt < 900)
-          ? this.pointer
-          : undefined,
-      attention:
-        this.pointerActive && (this.hover || performance.now() - this.pointerAt < 900)
-          ? this.pointer
-          : undefined,
-      pursuing:
-        this.pointerActive &&
-        !this.current &&
-        (!!this.hover || performance.now() - this.pointerAt < 900),
+      attention,
       pursuitSpeed:
-        this.pointerSpeed * Math.exp(-Math.max(0, performance.now() - this.pointerAt) / 240),
+        attention && !this.current ? this.pointerSpeed * Math.exp(-pointerAge / 240) : undefined,
       idle:
-        !quiet &&
         this.mode === 'scan' &&
-        !this.candidate &&
-        !this.current &&
         !this.hover &&
         // A stationary pointer is presence, not unresolved hunting intent.
         // Real movement restarts idleInputUntil; active edge travel still wins.
@@ -1979,40 +1754,11 @@ export class Cr4wler {
         this.time >= this.idleInputUntil &&
         !this.blurred &&
         performance.now() >= this.manualUntil,
-      surfaces: this.readSurfaces(surfaceTime, destination),
-    };
-    this.lastSpiderOptions = spiderOptions;
-    this.spider.update(quiet ? 0 : dt, this.time, destination, {
-      ...spiderOptions,
+      surfaces: this.pageSurfaces.current,
       surfaceDelta,
       pageMoving,
     });
     this.spider.render();
-    if (this.time >= this.nextTelemetry || quiet) {
-      this.nextTelemetry = this.time + 0.1;
-      this.updateActivity();
-      const canvas = this.root?.querySelector<HTMLCanvasElement>('canvas.visitor');
-      if (canvas) {
-        const position = this.spider.position;
-        canvas.dataset.bodyX = position.x.toFixed(1);
-        canvas.dataset.bodyY = position.y.toFixed(1);
-        canvas.dataset.destinationX = destination.x.toFixed(1);
-        canvas.dataset.destinationY = destination.y.toFixed(1);
-        canvas.dataset.motion = quiet
-          ? 'quiet'
-          : this.candidate || this.current
-            ? 'hunt'
-            : this.settings.followMouse && this.pointerActive
-              ? 'follow'
-              : 'explore';
-      }
-    }
-    // Quiet visitors and paused sessions never retain an animation loop. Event-driven
-    // geometry work remains available to keep existing aftermath correctly anchored.
-    if (quiet || this.paused) {
-      this.updateActivity();
-      return;
-    }
     this.requestFrame();
   };
 }

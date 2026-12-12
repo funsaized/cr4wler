@@ -1,18 +1,9 @@
-import { test, before, after } from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chromium } from 'playwright';
-import { serve } from '../scripts/serve.mjs';
+import { testSite } from './site.mjs';
 
-let browser, server, base;
-before(async () => {
-  server = await serve(0);
-  base = `http://127.0.0.1:${server.address().port}`;
-  browser = await chromium.launch({ channel: 'chromium', headless: true });
-});
-after(async () => {
-  await browser?.close();
-  server?.close();
-});
+const { browser, base } = await testSite();
+
 async function fixture(personality = 'dreamy') {
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
   await page.goto(`${base}/anticipation.html?autostart=off`);
@@ -36,8 +27,8 @@ async function fixture(personality = 'dreamy') {
         candidate: footprint(runtime.candidate),
         impact: footprint(runtime.current?.target),
         count: runtime.fragments.length,
-        selector: JSON.parse(JSON.stringify(runtime.lastSpiderOptions?.selector ?? null)),
-        grip: runtime.lastSpiderOptions?.grip,
+        selector: JSON.parse(JSON.stringify(runtime.spider.pose?.selector ?? null)),
+        grip: runtime.spider.pose?.grip,
         rig: runtime.spider?.diagnostics,
         settling: runtime.settling?.settleProgress,
         selection: [...(runtime.selection ?? [])].map((r) => [r.startOffset, r.endOffset]),
@@ -83,8 +74,15 @@ for (const [personality, min, max] of [
         const data = await page.evaluate(() => ({
           trace,
           text: runtime.fragments[0].target.text,
-          limit: Number(runtime.host.dataset.anticipationMs),
         }));
+        for (const { mode, candidate, impact } of data.trace) {
+          assert.equal(
+            !!candidate,
+            ['notice', 'investigate', 'lock', 'prepare'].includes(mode),
+            mode,
+          );
+          assert.equal(!!impact, mode === 'strike', mode);
+        }
         const first = (name) => data.trace.find((x) => x.mode === name);
         const notice = first('notice'),
           investigate = first('investigate'),
@@ -102,7 +100,6 @@ for (const [personality, min, max] of [
         );
         assert.equal(lock.count, 0);
         assert.equal(prepare.count, 0);
-        assert.ok(data.limit >= min && data.limit <= max);
         assert.ok(strike.at - prepare.at >= min && strike.at - prepare.at <= max + 100);
         assert.ok(
           Array.from(lock.candidate.text).length <=
@@ -154,7 +151,7 @@ test(
       );
       const impact = await page.evaluate(() => ({
         target: runtime.current.target.element.id,
-        selectedX: runtime.lastSpiderOptions.selector.rect.x,
+        selectedX: runtime.spider.pose.selector.rect.x,
         actualX: runtime.current.target.rect.x,
       }));
       assert.equal(impact.target, 'target-b');
@@ -191,7 +188,7 @@ test(
       const before = await page.evaluate(() => {
         return {
           mode: runtime.mode,
-          age: runtime.candidateAge,
+          age: runtime.hunt.age,
           time: runtime.phaseTime,
           text: runtime.candidate.text,
         };
@@ -200,7 +197,7 @@ test(
       assert.deepEqual(
         await page.evaluate(() => ({
           mode: runtime.mode,
-          age: runtime.candidateAge,
+          age: runtime.hunt.age,
           time: runtime.phaseTime,
           text: runtime.candidate.text,
         })),
@@ -251,7 +248,7 @@ for (const interruption of ['remove', 'change', 'hide', 'nested-scroll', 'wheel'
       assert.equal(await page.evaluate(() => !!runtime.candidate?.text.includes('Amber')), false);
       assert.equal(await page.evaluate(() => runtime.current !== null), false);
       assert.equal(
-        await page.evaluate(() => runtime.lastSpiderOptions?.selector?.phase === 'strike'),
+        await page.evaluate(() => runtime.spider.pose?.selector?.phase === 'strike'),
         false,
       );
     } finally {
@@ -311,7 +308,7 @@ for (const interruption of ['remove', 'change', 'hide']) {
         await page.waitForTimeout(90);
         assert.equal(await page.evaluate(() => !!runtime.current), false);
         assert.equal(
-          await page.evaluate(() => runtime.lastSpiderOptions?.selector?.phase === 'strike'),
+          await page.evaluate(() => runtime.spider.pose?.selector?.phase === 'strike'),
           false,
         );
         await page.evaluate(() => runtime.restore());

@@ -1,6 +1,7 @@
 /** Real pointer instrumentation for installed-extension CI and native demo capture.
  * The pointer marker is recording instrumentation, not part of the extension. */
 import assert from 'node:assert/strict';
+import { inspectExtension } from './inspect-extension.mjs';
 
 export async function preparePointerSession(page, { surface }) {
   await page.evaluate((surface) => {
@@ -17,22 +18,14 @@ export async function preparePointerSession(page, { surface }) {
     label.style.cssText =
       'position:fixed;top:12px;left:50%;transform:translateX(-50%);padding:7px 12px;border:1px solid #8df9d755;border-radius:50px;background:#10131aee;color:#b8ffde;font:10px monospace;z-index:2147483646;pointer-events:none';
     document.documentElement.append(label);
-    globalThis.pointerAudit = {
+    const pointerAudit = (globalThis.pointerAudit = {
       frames: [],
       longTasks: [],
       phases: [],
       effects: [],
       responses: [],
       intent: null,
-      rig: {
-        samples: 0,
-        maxReachRatio: 0,
-        maxBoneRatio: 0,
-        finite: true,
-        recoveries: [],
-        types: [],
-      },
-    };
+    });
     document.addEventListener(
       'pointermove',
       (event) => {
@@ -65,19 +58,6 @@ export async function preparePointerSession(page, { surface }) {
           feral: 'Feral / Jumping spider',
         }[host.dataset.personality];
         label.textContent = `${surface} · ${type ?? 'arriving'}`;
-        const canvas = host.shadowRoot.querySelector('canvas.visitor');
-        if (canvas?.dataset.rig) {
-          const d = JSON.parse(canvas.dataset.rig),
-            a = pointerAudit.rig;
-          a.samples++;
-          a.finite &&= d.finite;
-          a.maxReachRatio = Math.max(a.maxReachRatio, d.maxReach / d.reachLimit);
-          a.maxBoneRatio = Math.max(a.maxBoneRatio, d.maxBoneLength / d.boneLimit);
-          if (!a.types.includes(d.type)) a.types.push(d.type);
-          const last = a.recoveries.at(-1);
-          if (last?.phase !== d.recovery || last?.type !== d.type)
-            a.recoveries.push({ type: d.type, phase: d.recovery, reason: d.reason, at: now });
-        }
         const phase = host.dataset.phase;
         if (phase && pointerAudit.phases.at(-1)?.phase !== phase)
           pointerAudit.phases.push({ phase, at: now });
@@ -89,7 +69,11 @@ export async function preparePointerSession(page, { surface }) {
           const selected = [...CSS.highlights].some(
             ([name, h]) =>
               name.endsWith('-selection') &&
-              [...h].some((r) => document.getElementById(intent.id)?.contains(r.startContainer)),
+              [...h].some(
+                (r) =>
+                  document.getElementById(intent.id)?.contains(r.startContainer) &&
+                  r.toString() === intent.word,
+              ),
           );
           if (selected) {
             intent.ackAt = now;
@@ -107,28 +91,79 @@ export async function preparePointerSession(page, { surface }) {
   }, surface);
 }
 
+// Sample the pose only while capturing evidence. Keep the page model untouched.
+export async function auditRig(page) {
+  const inspect = await inspectExtension(await page.context().newCDPSession(page));
+  await inspect(`(() => {
+    const audit = globalThis.rigAudit = {
+      samples:0, maxReachRatio:0, maxBoneRatio:0, finite:true, recoveries:[], types:[],
+    };
+    function sample(now) {
+      const pose = __cr4wler.spider?.diagnostics;
+      if (!pose) return;
+      audit.samples++;
+      audit.finite &&= pose.finite;
+      audit.maxReachRatio = Math.max(audit.maxReachRatio, pose.maxReach / pose.reachLimit);
+      audit.maxBoneRatio = Math.max(audit.maxBoneRatio, pose.maxBoneLength / pose.boneLimit);
+      if (!audit.types.includes(pose.type)) audit.types.push(pose.type);
+      const last = audit.recoveries.at(-1);
+      if (last?.phase !== pose.recovery || last.type !== pose.type)
+        audit.recoveries.push({ type:pose.type, phase:pose.recovery, reason:pose.reason, at:now });
+      if(audit.samples < 9000) requestAnimationFrame(sample);
+    }
+    requestAnimationFrame(sample);
+  })()`);
+  return inspect;
+}
+
+// Aim at a real word. An element's midpoint may fall in a space or padding.
+export async function wordPoint(page, id, personality) {
+  return page.locator('#' + id).evaluate((element, personality) => {
+    const text = element.firstChild;
+    const word = /[a-z]{4,}/i.exec(text.data);
+    const range = document.createRange();
+    range.setStart(text, word.index);
+    range.setEnd(text, word.index + word[0].length);
+    const r = range.getBoundingClientRect();
+    const x = r.x + r.width / 2;
+    const y = r.y + r.height / 2;
+    const hit = document.elementFromPoint(x, y);
+    if (!element.contains(hit))
+      throw new Error(
+        `${element.id} at ${x}, ${y} is covered by ${hit?.tagName ?? 'the viewport edge'}`,
+      );
+    if (globalThis.pointerAudit)
+      globalThis.pointerAudit.intent = {
+        id: element.id,
+        word: word[0],
+        personality,
+        inputAt: null,
+        ackAt: null,
+      };
+    return { x, y };
+  }, personality);
+}
+
 async function pointAt(page, id, personality) {
-  const point = await page.evaluate((id) => {
-    const r = document.getElementById(id).getBoundingClientRect();
-    return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
-  }, id);
-  await page.evaluate(
-    ({ id, personality }) =>
-      (pointerAudit.intent = { id, personality, inputAt: null, ackAt: null }),
-    { id, personality },
-  );
+  const point = await wordPoint(page, id, personality);
   await page.mouse.move(point.x, point.y);
-  await page.waitForFunction(() => pointerAudit.intent?.ackAt !== null, null, { timeout: 2500 });
+  await page.waitForFunction(() => globalThis.pointerAudit.intent?.ackAt !== null, null, {
+    timeout: 2500,
+  });
   return point;
 }
-async function waitForMark(page, id) {
+export async function waitForMark(page, id) {
   await page.waitForFunction(
     (id) =>
       [...CSS.highlights].some(
         ([name, h]) =>
           name.startsWith('cr4wler-') &&
           !name.endsWith('-selection') &&
-          [...h].some((r) => document.getElementById(id)?.contains(r.startContainer)),
+          [...h].some(
+            (r) =>
+              document.getElementById(id)?.contains(r.startContainer) &&
+              r.toString() === globalThis.pointerAudit.intent.word,
+          ),
       ),
     id,
     { timeout: 10000 },
@@ -142,13 +177,25 @@ export async function runPointerSession(page, controls, dir, prefix) {
   await controls.summon();
   await page.bringToFront();
   await page.waitForSelector('[data-cr4wler-root]');
+  const inspect = await auditRig(page);
   // Complete first-use guidance before aiming at fixture text under its control surface.
   const hint = page.locator('[data-cr4wler-root] .tip button');
   if (await hint.count()) await hint.click();
-  // Exact synthetic fixture ids make the recording assertions independent of text.
+  // Spread six distinct visits across the exposed links, even when the text wraps.
   const targets = await page.evaluate(() => {
-    const links = [...document.querySelectorAll('#reference-volume-8 li>a:first-of-type')];
-    return [12, 3, 8, 15, 6, 10].map((i) => links[i].id);
+    const top = document.querySelector('nav').getBoundingClientRect().bottom;
+    const bottom = document
+      .querySelector('[data-cr4wler-root]')
+      .shadowRoot.querySelector('.dock')
+      .getBoundingClientRect().top;
+    const links = [...document.querySelectorAll('#reference-volume-8 li>a:first-of-type')].filter(
+      (link) => {
+        const r = link.getBoundingClientRect();
+        return r.top > top && r.bottom < bottom;
+      },
+    );
+    if (links.length < 6) throw Error('Expected six exposed links above the dock');
+    return [4, 0, 2, 5, 1, 3].map((i) => links[Math.round((i * (links.length - 1)) / 5)].id);
   });
   const originalScroll = await page.evaluate(() => scrollY);
   const originalPoint = await pointAt(page, targets[0], 'feral');
@@ -185,7 +232,7 @@ export async function runPointerSession(page, controls, dir, prefix) {
     .locator('[data-cr4wler-root] .piece')
     .evaluateAll((nodes) => nodes.map((n) => n.dataset.recordId));
   const rapidScroll = [];
-  await page.evaluate(() => (pointerAudit.intent = null));
+  await page.evaluate(() => (globalThis.pointerAudit.intent = null));
   for (const personality of ['curious', 'dreamy', 'feral']) {
     await controls.setPersonality(personality);
     await page.bringToFront();
@@ -198,18 +245,17 @@ export async function runPointerSession(page, controls, dir, prefix) {
     await page.mouse.wheel(0, -500);
     await page.waitForTimeout(120);
     await screenshot(`${personality}-recovery`);
-    await page.waitForFunction(
-      () => {
-        const c = document
-          .querySelector('[data-cr4wler-root]')
-          ?.shadowRoot?.querySelector('canvas.visitor');
-        if (!c?.dataset.rig) return false;
-        const r = JSON.parse(c.dataset.rig);
-        return r.recovery === 'none' && r.body.y >= 30 && r.body.y <= innerHeight - 30;
-      },
-      null,
-      { timeout: 3000 },
-    );
+    const visible = await inspect(`new Promise(resolve => {
+      const start = performance.now();
+      function check() {
+        const pose = __cr4wler.spider.diagnostics;
+        if (pose.recovery === 'none' && pose.body.y >= 30 && pose.body.y <= innerHeight-30) resolve(true);
+        else if (performance.now()-start > 3000) resolve(false);
+        else requestAnimationFrame(check);
+      }
+      check();
+    })`);
+    assert.ok(visible, 'spider returned to the viewport');
     const after = await page.evaluate(() => scrollY);
     await page.waitForTimeout(180);
     assert.equal(
@@ -269,7 +315,8 @@ export async function runPointerSession(page, controls, dir, prefix) {
   await page.waitForTimeout(700);
   await screenshot('restored');
   assert.equal(await page.locator('[data-cr4wler-root]').count(), 0);
-  const stats = await page.evaluate(() => pointerAudit);
+  const stats = await page.evaluate(() => globalThis.pointerAudit);
+  stats.rig = await inspect('rigAudit');
   assert.equal(stats.rig.finite, true);
   assert.ok(stats.rig.maxReachRatio <= 1.001, 'all recorded contacts stay within fixed reach');
   assert.ok(stats.rig.maxBoneRatio <= 1.001, 'all recorded bones retain physical length');

@@ -1,8 +1,9 @@
 /** Single-personality README footage. Runs the actual installed extension.
  * Every word, form value and pointer cue belongs to this synthetic fixture. */
+import { openControls } from './inspect-extension.mjs';
 import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
-import { preparePointerSession } from './pointer-session.mjs';
+import { preparePointerSession, auditRig, wordPoint, waitForMark } from './pointer-session.mjs';
 
 const titles = [
   'Footnotes for a passing comet',
@@ -57,39 +58,14 @@ async function movePointer(page, x, y, duration = 450) {
 }
 
 async function feed(page, id) {
-  const point = await page.locator(`#${id}`).evaluate((node) => {
-    const text = node.firstChild;
-    const start = text.textContent.search(/\S/);
-    const character = document.createRange();
-    character.setStart(text, start);
-    character.setEnd(text, start + 1);
-    const r = character.getBoundingClientRect();
-    return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
-  });
-  assert.ok(point.y > 90 && point.y < 940, 'chosen word must be visibly inside the habitat');
-  await page.evaluate(
-    (id) => (pointerAudit.intent = { id, personality: 'curious', inputAt: null, ackAt: null }),
-    id,
-  );
+  const point = await wordPoint(page, id, 'curious');
+  assert.ok(point.y > 90 && point.y < 940, 'chosen word must be visible');
   await movePointer(page, point.x, point.y);
-  await page.waitForFunction(
-    (id) =>
-      [...CSS.highlights].some(
-        ([name, highlights]) =>
-          name.startsWith('cr4wler-') &&
-          !name.endsWith('-selection') &&
-          [...highlights].some((range) =>
-            document.getElementById(id).contains(range.startContainer),
-          ),
-      ),
-    id,
-    { timeout: 12000 },
-  );
+  await waitForMark(page, id);
   await page.waitForTimeout(1000);
 }
 
-export async function captureHeroSession({ context, cdp, id, dir, sourceCommit }) {
-  await writeFile('dist/hero-capture.html', fixture());
+export async function captureHeroSession({ base, context, cdp, id, dir, sourceCommit }) {
   const createdAt = Date.now();
   const page = await context.newPage();
   const video = page.video();
@@ -106,7 +82,8 @@ export async function captureHeroSession({ context, cdp, id, dir, sourceCommit }
     evidence.timeline.push({ stage, atSeconds: (Date.now() - createdAt) / 1000 });
   };
   try {
-    const url = 'http://127.0.0.1:4173/hero-capture.html';
+    const url = `${base}/hero-capture.html`;
+    await page.route(url, (route) => route.fulfill({ contentType: 'text/html', body: fixture() }));
     await page.goto(url);
     const original = await page.locator('main').innerHTML();
     const requests = [],
@@ -115,8 +92,10 @@ export async function captureHeroSession({ context, cdp, id, dir, sourceCommit }
     page.on('pageerror', (error) => errors.push(error.message));
     await page.evaluate(() => {
       globalThis.heroSiteActions = { click: 0, input: 0, change: 0, submit: 0 };
-      for (const type of Object.keys(heroSiteActions))
-        document.querySelector('main').addEventListener(type, () => heroSiteActions[type]++, true);
+      for (const type of Object.keys(globalThis.heroSiteActions))
+        document
+          .querySelector('main')
+          .addEventListener(type, () => globalThis.heroSiteActions[type]++, true);
     });
     await preparePointerSession(page, { surface: 'Installed extension · cursor following ON' });
     await page.evaluate(() => {
@@ -125,10 +104,10 @@ export async function captureHeroSession({ context, cdp, id, dir, sourceCommit }
       globalThis.heroPersonalities = new Set();
       const sample = () => {
         const hosts = document.querySelectorAll('[data-cr4wler-root]');
-        heroMaxVisitors = Math.max(heroMaxVisitors, hosts.length);
+        globalThis.heroMaxVisitors = Math.max(globalThis.heroMaxVisitors, hosts.length);
         for (const host of hosts) {
-          heroVisitorHosts.add(host);
-          if (host.dataset.personality) heroPersonalities.add(host.dataset.personality);
+          globalThis.heroVisitorHosts.add(host);
+          if (host.dataset.personality) globalThis.heroPersonalities.add(host.dataset.personality);
         }
         requestAnimationFrame(sample);
       };
@@ -138,13 +117,7 @@ export async function captureHeroSession({ context, cdp, id, dir, sourceCommit }
       marker.style.width = marker.style.height = '20px';
       marker.style.borderWidth = '3px';
     });
-    const target = (
-      await cdp.send('Target.getTargets', { filter: [{ type: 'tab' }] })
-    ).targetInfos.find((target) => target.type === 'tab' && target.url === url);
-    await cdp.send('Extensions.triggerAction', { id, targetId: target.targetId });
-    popup = await context.newPage();
-    await page.bringToFront();
-    await popup.goto(`chrome-extension://${id}/popup.html`);
+    popup = await openControls(page, cdp, id);
     await popup.locator('[data-personality="curious"]').click();
     await popup.locator('#follow-mouse').setChecked(true);
     await popup.locator('#intensity').evaluate((input) => {
@@ -160,6 +133,7 @@ export async function captureHeroSession({ context, cdp, id, dir, sourceCommit }
     await page.waitForFunction(
       () => document.querySelector('[data-cr4wler-root]').dataset.personality === 'curious',
     );
+    const inspect = await auditRig(page);
     evidence.clipStartSeconds = (Date.now() - createdAt) / 1000;
     for (const number of [2, 4, 6]) {
       await mark(`hover-and-eat-${number}`);
@@ -170,7 +144,7 @@ export async function captureHeroSession({ context, cdp, id, dir, sourceCommit }
       .evaluateAll((nodes) => [...new Set(nodes.map((node) => node.dataset.recordId))]);
     assert.ok(retained.length >= 3, 'three hovered phrases must leave real persistent marks');
     await mark('pointer-to-bottom-edge');
-    await page.evaluate(() => (pointerAudit.intent = null));
+    await page.evaluate(() => (globalThis.pointerAudit.intent = null));
     const initial = await page.evaluate(() => scrollY);
     await movePointer(page, 720, 982, 650);
     await page.waitForTimeout(3100);
@@ -193,7 +167,7 @@ export async function captureHeroSession({ context, cdp, id, dir, sourceCommit }
     await mark('eat-newly-visible-word');
     await feed(page, next);
     await mark('pointer-to-top-edge');
-    await page.evaluate(() => (pointerAudit.intent = null));
+    await page.evaluate(() => (globalThis.pointerAudit.intent = null));
     await movePointer(page, 720, 18, 650);
     await page.waitForTimeout(3200);
     await movePointer(page, 650, 480, 500);
@@ -208,18 +182,19 @@ export async function captureHeroSession({ context, cdp, id, dir, sourceCommit }
     await mark('persistent-aftermath-returned');
     await page.waitForTimeout(1100);
     evidence.clipEndSeconds = (Date.now() - createdAt) / 1000;
-    const audit = await page.evaluate(() => pointerAudit);
+    const audit = await page.evaluate(() => globalThis.pointerAudit);
+    audit.rig = await inspect('rigAudit');
     assert.equal(
-      await page.evaluate(() => heroMaxVisitors),
+      await page.evaluate(() => globalThis.heroMaxVisitors),
       1,
       'exactly one visitor engine throughout',
     );
     assert.equal(
-      await page.evaluate(() => heroVisitorHosts.size),
+      await page.evaluate(() => globalThis.heroVisitorHosts.size),
       1,
       'same visitor host throughout',
     );
-    assert.deepEqual(await page.evaluate(() => [...heroPersonalities]), ['curious']);
+    assert.deepEqual(await page.evaluate(() => [...globalThis.heroPersonalities]), ['curious']);
     assert.deepEqual(
       audit.rig.types,
       ['widow'],
@@ -235,7 +210,7 @@ export async function captureHeroSession({ context, cdp, id, dir, sourceCommit }
     assert.equal(page.url(), url);
     assert.deepEqual(requests, []);
     assert.deepEqual(errors, []);
-    assert.deepEqual(await page.evaluate(() => heroSiteActions), {
+    assert.deepEqual(await page.evaluate(() => globalThis.heroSiteActions), {
       click: 0,
       input: 0,
       change: 0,
@@ -250,10 +225,10 @@ export async function captureHeroSession({ context, cdp, id, dir, sourceCommit }
       scroll: { initial, advanced, stopped, returned: returnedScroll, realPointerOnly: true },
       persistentRecordIds: retained,
       exactRestore: true,
-      maxVisitorCount: await page.evaluate(() => heroMaxVisitors),
-      uniqueVisitorHosts: await page.evaluate(() => heroVisitorHosts.size),
-      personalities: await page.evaluate(() => [...heroPersonalities]),
-      siteActions: await page.evaluate(() => heroSiteActions),
+      maxVisitorCount: await page.evaluate(() => globalThis.heroMaxVisitors),
+      uniqueVisitorHosts: await page.evaluate(() => globalThis.heroVisitorHosts.size),
+      personalities: await page.evaluate(() => [...globalThis.heroPersonalities]),
+      siteActions: await page.evaluate(() => globalThis.heroSiteActions),
       requests,
       errors,
       rig: audit.rig,

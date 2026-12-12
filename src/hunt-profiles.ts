@@ -16,7 +16,7 @@ export interface HuntProfile {
   rest: number;
   arrive: number;
   choice: number;
-  effects: readonly Effect[];
+  effects: readonly [Effect, ...Effect[]];
 }
 export const huntProfiles: Record<Personality, HuntProfile> = {
   dreamy: {

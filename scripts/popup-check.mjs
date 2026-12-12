@@ -1,4 +1,5 @@
 /** Headed native toolbar-popup checks; never changes extension policy or permissions. */
+import { inspectExtension } from './inspect-extension.mjs';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
@@ -8,13 +9,13 @@ import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { serve } from './serve.mjs';
+import { serve, serverOrigin } from './serve.mjs';
 
 const directory = 'artifacts/extension-evidence/popup';
 await mkdir(directory, { recursive: true });
 const profile = await mkdtemp(join(tmpdir(), 'cr4wler-native-popup-'));
-const server = await serve(0);
-const base = `http://127.0.0.1:${server.address().port}`;
+const server = await serve();
+const base = serverOrigin(server);
 let context, cdp, recording;
 const evidence = {
   sourceCommit: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
@@ -126,7 +127,7 @@ async function nativePopup(id, site) {
       recordPopupClose(JSON.stringify({
         calls: ++calls,
         targetId: ${JSON.stringify(target.targetId)},
-        confirmedActive: document.querySelector('#summon').textContent.includes('Your tiny menace is here'),
+        confirmedActive: document.querySelector('#summon').hidden && !document.querySelector('#pause').disabled,
         toolbarView: chrome.extension.getViews({type:'popup'}).includes(window)
       }));
       nativeClose();
@@ -150,6 +151,16 @@ try {
     ignoreDefaultArgs: ['--disable-extensions'],
     args: ['--enable-unsafe-extension-debugging'],
   });
+  // Chromium disables an unpacked extension on reload without Developer mode.
+  // This setting belongs only to the disposable profile used by the optional check.
+  const checkReload = process.env.CR4WLER_CHECK_RELOAD === '1';
+  if (checkReload) {
+    const manager = context.pages()[0];
+    await manager.goto('chrome://extensions/');
+    const toggle = manager.locator('extensions-toolbar #devMode');
+    if (!(await toggle.evaluate((el) => el.checked))) await toggle.click();
+    await manager.goto('about:blank');
+  }
   if (process.env.CR4WLER_RECORD_DESKTOP === '1') {
     recording = spawn(
       'ffmpeg',
@@ -187,7 +198,6 @@ try {
   }
   cdp = await context.browser().newBrowserCDPSession();
   const { id } = await cdp.send('Extensions.loadUnpacked', { path: resolve('dist') });
-  const worker = context.serviceWorkers()[0] ?? (await context.waitForEvent('serviceworker'));
   const site = await context.newPage();
   await site.goto(`${base}/reference.html?autostart=off`);
   const original = await site.locator('main').innerHTML(),
@@ -198,7 +208,7 @@ try {
   site.on('pageerror', (error) => errors.push(error.message));
   await site.evaluate(() => {
     globalThis.siteCloseAttempts = 0;
-    window.close = () => siteCloseAttempts++;
+    window.close = () => globalThis.siteCloseAttempts++;
   });
 
   let popup = await nativePopup(id, site);
@@ -239,16 +249,21 @@ try {
   assert.equal(evidence.closes[0].toolbarView, true);
   assert.equal(site.isClosed(), false);
   assert.equal(await site.locator('[data-cr4wler-root]').count(), 1);
-  const status = await worker.evaluate(async () => {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    return chrome.tabs.sendMessage(tab.id, { type: 'CR4WLER', action: 'status' });
-  });
+  const debug = await context.newCDPSession(site);
+  const inspect = await inspectExtension(debug);
+  const status = await inspect('__cr4wler.status()');
+  await debug.detach();
   assert.equal(status.personality, 'feral');
   assert.equal(status.intensity, 0.83);
   assert.equal(status.followMouse, true);
   evidence.success = { popupClosed: true, closeCalls: 1, status, siteStillOpen: true };
   await site.waitForTimeout(1200);
   assert.equal(await site.locator('[data-cr4wler-root] .tip').count(), 1);
+  assert.doesNotMatch(
+    await site.locator('[data-cr4wler-root] .tip').innerText(),
+    /turn on Follow my cursor/i,
+    'following was already on at launch',
+  );
   await site.screenshot({ caret: 'initial', path: `${directory}/first-use.png` });
   await site.locator('[data-cr4wler-root] .tip button').focus();
   await site.keyboard.press('Enter');
@@ -315,7 +330,7 @@ try {
         }),
     );
   }
-  assert.equal(await site.evaluate(() => siteCloseAttempts), 0);
+  assert.equal(await site.evaluate(() => globalThis.siteCloseAttempts), 0);
   assert.equal(site.url(), originalURL);
   assert.deepEqual(requests, []);
   assert.deepEqual(errors, []);
@@ -390,10 +405,7 @@ try {
     closeCalls: 0,
   };
   assert.equal(await popup.evaluate('document.querySelector("#pause").disabled'), true);
-  assert.equal(
-    await popup.evaluate('document.querySelector("#summon").textContent.includes("is here")'),
-    false,
-  );
+  assert.equal(await popup.evaluate('document.querySelector("#summon").hidden'), false);
   popup.dispose();
   await restricted.goto(`${base}/reference.html?autostart=off`);
   popup = await nativePopup(id, restricted);
@@ -405,50 +417,47 @@ try {
   await restricted.close();
   evidence.failure.retryOnOrdinaryPage = true;
   console.log('Native failure/retry verified.');
-  if (process.env.CR4WLER_CHECK_RELOAD === '1') {
-    // A real extension reload approximates an update with the same extension ID.
-    const updater = await context.newPage();
-    await updater.goto(`chrome-extension://${id}/popup.html`);
-    console.log('Extension reload page opened.');
-    await updater.evaluate(() => {
-      setTimeout(() => chrome.runtime.reload(), 500);
-    });
-    console.log('Extension reload requested.');
-    await delay(1000);
-    console.log('Extension reload wait finished.');
-    // Keep the updater tab until context teardown; reload may replace its CDP target.
+  // This time the hosted demo is already running in the page's own JS world.
+  const demo = await context.newPage();
+  await demo.goto(base);
+  const visitor = demo.locator('[data-cr4wler-root]');
+  assert.equal(await visitor.count(), 1);
+  await visitor.evaluate((host) => {
+    globalThis.originalVisitor = host;
+  });
+  popup = await nativePopup(id, demo);
+  await popup.evaluate('document.querySelector("#summon").click()');
+  await until(
+    () =>
+      popup.evaluate('document.querySelector("#status").textContent.includes("already a spider")'),
+    'the popup recognizes a running demo',
+  );
+  assert.equal(await popup.evaluate('document.querySelector("#summon").disabled'), true);
+  assert.equal(await visitor.count(), 1);
+  assert.equal(await visitor.evaluate((host) => host === globalThis.originalVisitor), true);
+  evidence.existingDemo = { visitors: 1, originalPreserved: true };
+  popup.dispose();
+  await demo.close();
+  if (checkReload) {
+    popup = await nativePopup(id, site);
+    await popup.evaluate('setTimeout(() => chrome.runtime.reload(), 50)');
+    await until(async () => !(await targetExists(popup.targetId)), 'reload closes the popup');
+    popup.dispose();
     await site.reload();
-    console.log('Site reloaded after extension reload.');
-    const reloadedControls = await context.newPage();
-    await site.bringToFront();
-    await reloadedControls.goto(`chrome-extension://${id}/popup.html`);
-    await reloadedControls.waitForFunction(
-      () => document.querySelector('#intensity').value === '83',
-    );
-    assert.equal(await reloadedControls.locator('#follow-mouse').isChecked(), true);
-    assert.equal(await reloadedControls.evaluate(() => chrome.runtime.id), id);
-    assert.equal(
-      await reloadedControls.evaluate(() => localStorage.getItem('cr4wler.first-use.v1')),
-      'shown',
-    );
-    await reloadedControls
-      .locator('body')
-      .screenshot({ caret: 'initial', path: `${directory}/after-extension-reload.png` });
-    evidence.extensionReload = {
-      sameId: true,
-      preferencesSurvive: true,
-      hintDoesNotRepeat: true,
-      surface:
-        'Actual extension popup page opened in a tab after runtime.reload; native toolbar verified before reload',
-      limitation:
-        'Experimental CDP toolbar trigger did not return after runtime.reload; post-update native toolbar behavior remains unverified',
-    };
-  } else {
-    evidence.extensionReload = {
-      tested: false,
-      limitation:
-        'The optional runtime.reload check was blocked by the experimental CDP installation: the reloaded extension page returned ERR_BLOCKED_BY_CLIENT. No policy bypass was attempted.',
-    };
+    popup = await nativePopup(id, site);
+    assert.equal(await popup.evaluate('chrome.runtime.id'), id);
+    assert.equal(await popup.evaluate('document.querySelector("#intensity").value'), '83');
+    assert.equal(await popup.evaluate('document.querySelector("#follow-mouse").checked'), true);
+    const capture = await popup.send('Page.captureScreenshot');
+    await writeFile(`${directory}/after-extension-reload.png`, Buffer.from(capture.data, 'base64'));
+    await popup.evaluate('document.querySelector("#summon").click()');
+    await until(async () => !(await targetExists(popup.targetId)), 'reloaded visitor confirmed');
+    popup.dispose();
+    assert.equal(await site.locator('[data-cr4wler-root]').count(), 1);
+    assert.equal(await site.locator('[data-cr4wler-root] .tip').count(), 0);
+    await site.keyboard.press('Escape');
+    assert.equal(await site.locator('[data-cr4wler-root]').count(), 0);
+    evidence.extensionReload = { sameId: true, preferencesSurvive: true, hintDoesNotRepeat: true };
   }
   evidence.browser = context.browser().version();
   evidence.exactRestore = true;

@@ -6,7 +6,7 @@ import { resolve } from 'node:path';
 import os from 'node:os';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { serve } from './serve.mjs';
+import { serve, serverOrigin } from './serve.mjs';
 const output = process.argv[2] ?? 'artifacts/runtime-performance.json';
 const cycles = Number(process.env.CYCLES ?? 2);
 const huntMs = Number(process.env.HUNT_MS ?? 8000);
@@ -63,7 +63,7 @@ try {
     const cdp = await page.context().newCDPSession(page);
     await cdp.send('Performance.enable');
     await page.goto(
-      process.env.URL ?? 'http://127.0.0.1:4173/reference.html?theme=night&autostart=off',
+      process.env.URL ?? `${serverOrigin(server)}/reference.html?theme=night&autostart=off`,
     );
     await page.evaluate(() => {
       globalThis.__cr4wlerPlayground?.engine.restore();
@@ -76,20 +76,26 @@ try {
     // DevTools injection, like an extension, does not require weakening the host CSP.
     await page.evaluate(bundle.outputFiles[0].text);
     await page.evaluate(() => {
-      globalThis.samples = {
-        startedAt: performance.now(),
-        frames: [],
-        calls: {},
-        longTasks: [],
-        counts: [],
-        inputLatency: [],
+      const { runtime } = globalThis;
+      let samples, pendingInput, lastFrame;
+      globalThis.resetSamples = () => {
+        pendingInput = lastFrame = null;
+        samples = globalThis.samples = {
+          startedAt: performance.now(),
+          frames: [],
+          calls: {},
+          longTasks: [],
+          counts: [],
+          inputLatency: [],
+        };
       };
+      globalThis.resetSamples();
       const wrap = (object, key, label = key) => {
-        const original = object[key].bind(object);
-        object[key] = (...args) => {
+        const original = object[key];
+        object[key] = function (...args) {
           const start = performance.now();
           try {
-            return original(...args);
+            return original.apply(this, args);
           } finally {
             (samples.calls[label] ??= []).push(performance.now() - start);
           }
@@ -110,7 +116,6 @@ try {
       ]) {
         wrap(runtime, key);
       }
-      globalThis.pendingInput = null;
       for (const type of ['pointermove', 'wheel', 'scroll', 'resize'])
         addEventListener(
           type,
@@ -139,13 +144,9 @@ try {
         };
         return result;
       };
-      const measure = Range.prototype.getBoundingClientRect;
-      Range.prototype.getBoundingClientRect = function () {
-        const start = performance.now();
-        const result = measure.call(this);
-        (samples.calls.rangeBounds ??= []).push(performance.now() - start);
-        return result;
-      };
+      // Count both kinds of text measurement, including wrapped lines and cursor hits.
+      wrap(Range.prototype, 'getBoundingClientRect', 'rangeBounds');
+      wrap(Range.prototype, 'getClientRects', 'rangeRects');
       new PerformanceObserver((list) =>
         samples.longTasks.push(
           ...list
@@ -154,7 +155,6 @@ try {
             .map((e) => e.duration),
         ),
       ).observe({ type: 'longtask' });
-      globalThis.lastFrame = null;
       const tick = (now) => {
         if (lastFrame !== null) samples.frames.push(now - lastFrame);
         lastFrame = now;
@@ -207,20 +207,11 @@ try {
     });
     const phases = [];
     const phase = async (name, work) => {
-      await page.evaluate(() => {
-        samples.startedAt = performance.now();
-        samples.frames = [];
-        samples.calls = {};
-        samples.longTasks = [];
-        samples.counts = [];
-        samples.inputLatency = [];
-        pendingInput = null;
-        lastFrame = null;
-      });
+      await page.evaluate(() => globalThis.resetSamples());
       const before = await cdp.send('Performance.getMetrics');
       await work();
       const after = await cdp.send('Performance.getMetrics');
-      const data = await page.evaluate(() => samples);
+      const data = await page.evaluate(() => globalThis.samples);
       const metrics = Object.fromEntries(
         after.metrics.map((m) => [
           m.name,
@@ -265,14 +256,16 @@ try {
         ...(await cdp.send('Runtime.getHeapUsage')),
         runtime: await page.evaluate(() => ({
           roots: document.querySelectorAll('[data-cr4wler-root]').length,
-          raf: runtime.raf,
-          scanning: runtime.scanning,
-          records: runtime.fragments.length,
-          targets: runtime.targets.length,
-          surfaces: runtime.pageSurfaces.diagnostics.anchors,
-          detachedControls: [runtime.activity, runtime.pauseButton, runtime.tip].filter(
-            (n) => n && !n.isConnected,
-          ).length,
+          raf: globalThis.runtime.raf,
+          scanning: globalThis.runtime.scanning,
+          records: globalThis.runtime.fragments.length,
+          targets: globalThis.runtime.targets.length,
+          surfaces: globalThis.runtime.pageSurfaces.diagnostics.anchors,
+          detachedControls: [
+            globalThis.runtime.activity,
+            globalThis.runtime.pauseButton,
+            globalThis.runtime.tip,
+          ].filter((n) => n && !n.isConnected).length,
           userEdit: document.querySelector('#fixture-input, #protected-input')?.value,
         })),
       });
@@ -293,11 +286,11 @@ try {
       }, cycle);
       if (enabled)
         await page.evaluate(() =>
-          runtime.summon({ personality: 'feral', intensity: 0.8, followMouse: false }),
+          globalThis.runtime.summon({ personality: 'feral', intensity: 0.8, followMouse: false }),
         );
       await phase(`destruction-${cycle}`, () => page.waitForTimeout(huntMs));
       await phase(`follow-${cycle}`, async () => {
-        if (enabled) await page.evaluate(() => runtime.configure({ followMouse: true }));
+        if (enabled) await page.evaluate(() => globalThis.runtime.configure({ followMouse: true }));
         for (let i = 0; i < 5; i++) {
           await page.mouse.move(520 + i * 22, 240 + i * 65);
           await page.waitForTimeout(900);
@@ -329,14 +322,14 @@ try {
         }
       });
       await phase(`pause-${cycle}`, async () => {
-        if (enabled) await page.evaluate(() => runtime.pause());
+        if (enabled) await page.evaluate(() => globalThis.runtime.pause());
         await page.waitForTimeout(700);
         await page.evaluate(() => scrollBy(0, 250));
         await page.waitForTimeout(300);
       });
       await snapshot(`active-${cycle}`);
       await phase(`reset-${cycle}`, async () => {
-        if (enabled) await page.evaluate(() => runtime.restore());
+        if (enabled) await page.evaluate(() => globalThis.runtime.restore());
         await page.waitForTimeout(700);
       });
       await snapshot(`reset-${cycle}`);

@@ -41,17 +41,17 @@ test('playful status preserves state priority and actionable guidance', () => {
     recordLimitReached: false,
     followMouse: true,
   };
-  assert.match(statusLabel(s), /Hover.*Edges scroll/);
-  assert.match(statusLabel(s, true), /Exploring.*pointer/);
+  assert.match(statusLabel(s), /Hover/);
+  assert.match(statusLabel(s, true), /Exploring/);
   assert.doesNotMatch(statusLabel(s, true), /Hover/);
   s.recordLimitReached = true;
   assert.match(statusLabel(s), /full.*Restore/);
   s.reducedMotion = true;
-  assert.match(statusLabel(s), /Reduced motion.*no new strikes/);
+  assert.match(statusLabel(s), /Reduced motion.*No new bites/);
   s.paused = true;
   assert.match(statusLabel(s), /Paused.*Resume/);
   s.active = false;
-  assert.match(statusLabel(s), /No visitor.*Summon/);
+  assert.match(statusLabel(s), /Summon.*Restore/);
   for (const intensity of [0, 0.33, 0.7, 1]) {
     assert.ok(intensityLabel(intensity).startsWith(`${Math.round(intensity * 100)}% · `));
   }

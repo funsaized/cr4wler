@@ -1,18 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdir, writeFile } from 'node:fs/promises';
-import { execFileSync } from 'node:child_process';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { saveMotion } from './motion-check.mjs';
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { inspectExtension, openControls } from './inspect-extension.mjs';
 
 /** Pointer-driven material checks on the unmodified, installed content bundle. */
-export async function captureMaterialSessions({
-  context,
-  cdp,
-  id,
-  worker,
-  dir,
-  base = 'http://127.0.0.1:4173',
-}) {
+export async function captureMaterialSessions({ context, cdp, id, dir, base }) {
   const directory = `${dir}/materials`;
   await mkdir(directory, { recursive: true });
   const sessions = [];
@@ -37,26 +30,7 @@ export async function captureMaterialSessions({
         await capture({ path: `${directory}/${prefix}-before.png` });
         page.on('request', (request) => requests.push(request.url()));
         page.on('pageerror', (error) => errors.push(error.message));
-        const denied = await worker.evaluate(async () => {
-          const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-          try {
-            await chrome.scripting.executeScript({
-              target: { tabId: tab.id },
-              files: ['content.js'],
-            });
-            return false;
-          } catch {
-            return true;
-          }
-        });
-        assert.equal(denied, true, 'new fixture needs its own toolbar gesture');
-        const tab = (
-          await cdp.send('Target.getTargets', { filter: [{ type: 'tab' }] })
-        ).targetInfos.find((t) => t.url === originalURL);
-        await cdp.send('Extensions.triggerAction', { id, targetId: tab.targetId });
-        popup = await context.newPage();
-        await page.bringToFront();
-        await popup.goto(`chrome-extension://${id}/popup.html`);
+        popup = await openControls(page, cdp, id);
         await popup.locator(`[data-personality="${personality}"]`).click();
         await popup.locator('#follow-mouse').check();
         await popup.locator('#summon').click();
@@ -102,7 +76,7 @@ export async function captureMaterialSessions({
             }));
           assert.ok(piece.finite && piece.shards <= 16);
           // Read-only proof from the actual isolated controller, without changing its bundle/state.
-          const [support] = await worker.evaluate(async () => {
+          const [support] = await popup.evaluate(async () => {
             const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
             return chrome.scripting.executeScript({
               target: { tabId: tab.id },
@@ -166,7 +140,7 @@ export async function captureMaterialSessions({
         assert.equal(await page.locator('main').innerHTML(), original);
         assert.equal(await page.locator('#fixture-input').inputValue(), 'User edit survives Reset');
         assert.equal(page.url(), originalURL);
-        assert.deepEqual(await page.evaluate(() => materialActions), {
+        assert.deepEqual(await page.evaluate(() => globalThis.materialActions), {
           click: 0,
           input: 0,
           change: 0,
@@ -187,19 +161,15 @@ export async function captureMaterialSessions({
       } catch (error) {
         result.error = error.message;
         const debug = await page.context().newCDPSession(page);
-        const contexts = [];
-        debug.on('Runtime.executionContextCreated', (event) => contexts.push(event.context.id));
-        await debug.send('Runtime.enable');
-        for (const contextId of contexts) {
-          const state = await debug.send('Runtime.evaluate', {
-            contextId,
-            returnByValue: true,
-            expression: `(() => { const e=globalThis.__cr4wler; if(!e?.spider)return null;
-            const s=e.spider;return {phase:e.status().phase, destination:e.destination,body:s.body,
-              velocity:s.velocity,angle:s.angle,lean:s.lean,weightShift:s.weightShift,
-              bodyOffset:s.bodyOffset(),reach:s.diagnostics.reachLimit,legs:s.legs}; })()`,
-          });
-          if (state.result?.value) result.diagnostics = state.result.value;
+        try {
+          const inspect = await inspectExtension(debug);
+          result.diagnostics = await inspect(`({
+            phase: __cr4wler.status().phase,
+            destination: __cr4wler.destination,
+            spider: __cr4wler.spider?.diagnostics
+          })`);
+        } catch (diagnosticError) {
+          result.diagnosticError = diagnosticError.message;
         }
         await debug.detach();
         await capture({ path: `${directory}/${prefix}-failure.png` }).catch(() => {});
@@ -209,36 +179,10 @@ export async function captureMaterialSessions({
         await page.close();
         await popup?.close();
         if (video) {
-          const normal = `${directory}/${prefix}-normal.webm`,
-            slow = `${directory}/${prefix}-slow.webm`;
-          await video.saveAs(normal);
-          execFileSync(
-            'ffmpeg',
-            [
-              '-y',
-              '-i',
-              normal,
-              '-vf',
-              'setpts=3*PTS',
-              '-an',
-              '-c:v',
-              'libvpx-vp9',
-              '-b:v',
-              '0',
-              '-crf',
-              '36',
-              slow,
-            ],
-            { stdio: 'ignore' },
-          );
-          result.motion = {
-            normal: `${prefix}-normal.webm`,
-            slow: `${prefix}-slow.webm`,
-            slowMethod: '3x playback of the captured frames; no interpolation',
-            normalSha256: createHash('sha256')
-              .update(await readFile(normal))
-              .digest('hex'),
-          };
+          result.motion = await saveMotion(video, directory, prefix);
+          result.motion.normalSha256 = createHash('sha256')
+            .update(await readFile(`${directory}/${result.motion.normal}`))
+            .digest('hex');
         }
         await writeFile(
           `${directory}/result.json`,

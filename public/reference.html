@@ -1,60 +1,54 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" class="demo">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <title>Digital wildlife — The Open Field Guide</title>
+    <link rel="stylesheet" href="controls.css" />
     <link rel="stylesheet" href="reference.css" />
   </head>
   <body id="reference-top">
-    <nav data-cr4wler-ignore>
-      <a class="wordmark" href="playground.html">✳ cr4wler <span>FIELD TEST / 003</span></a
-      ><span class="nav-links"
-        ><a href="playground.html">Night garden ↗</a
-        ><a id="archive-theme" href="reference.html?theme=night">Night archive ↗</a></span
-      >
+    <nav aria-label="Spider controls">
+      <div class="lab-controls" data-cr4wler-ignore>
+        <a class="brand" href="playground.html"><img src="icons/48.png" alt="" />cr4wler</a>
+        <!-- settings -->
+        <a id="archive-theme" href="reference.html?theme=night">Dark mode</a>
+      </div>
     </nav>
     <div class="page-layout">
-      <aside class="contents" data-cr4wler-ignore>
-        <span>ON THIS PAGE</span><a href="#overview">Overview</a
-        ><a href="#reference-appendix">References</a><a href="#reference-volume-30">Volume 30</a
-        ><a href="#reference-volume-60">Volume 60</a><a href="#protected">Control group</a>
-        <p>1,800 fictional references.<br />A very long way to wander.</p>
+      <aside class="contents" data-cr4wler-ignore aria-label="On this page">
+        <a href="#overview">Overview</a>
+        <a href="#reference-appendix">References</a>
+        <a href="#reference-volume-30">Volume 30</a>
+        <a href="#reference-volume-60">Volume 60</a>
+        <a href="#protected">Editor</a>
       </aside>
       <main>
         <header id="overview">
-          <div class="kicker">THE OPEN FIELD GUIDE / SPECULATIVE NATURAL HISTORY</div>
+          <div class="kicker">The Open Field Guide</div>
           <h1>Digital wildlife</h1>
-          <div class="article-meta">An ordinary page for an extraordinary little visitor.</div>
           <p class="lede">
             Between a hyperlink and a footnote lives a species with a remarkable appetite for
             typography.
           </p>
         </header>
         <p>
-          <strong>Digital wildlife</strong> describes the small, uninvited curiosities found in the
-          margins of an otherwise orderly internet. This synthetic reference page provides an
-          unusually long habitat for a
-          <a href="#reference-appendix">particularly expressive arachnid</a>. Its neon skeleton is
-          best observed against an everyday white page.
+          Take the <a href="#reference-appendix">common footnote spider</a>. It can sit for minutes
+          on the edge of a comma, waiting for a word to come within reach. Its usual prey is a short
+          noun. A hungry one will tackle an entire citation.
         </p>
-        <div class="abstract">
-          <span>FIELD OBSERVATION 08</span>
-          <p>
-            A bright point searches. A box settles around a phrase. For one expectant moment,
-            everything is still. Then the letters come apart.
-          </p>
-        </div>
+        <blockquote class="abstract">
+          I found the year of publication hanging by a thread below the title. The author’s name was
+          halfway down the page.
+        </blockquote>
         <p>
           Scroll through the archive. Leave a trail of loosened phrases, sliced words and color.
-          Return to an earlier volume and your marks should still be there.
-          <strong>Restore</strong>, <strong>Escape</strong> or a page refresh restores the
-          composition.
+          Return to an earlier volume and your marks should still be there. Choose
+          <strong>Restore</strong> or press <strong>Esc</strong> to clear the trail.
         </p>
         <h2>References and further wandering</h2>
         <p class="editor-note">
-          All names, publications and DOI strings below are fictional fixtures. Links point within
-          this document; the spider never activates them.
+          These 1,800 references are fictional. Every link stays on this page.
         </p>
         <div id="reference-appendix"></div>
         <section class="protected" id="protected" data-cr4wler-ignore>
@@ -82,47 +76,8 @@
             This editable text is protected, too.
           </div>
         </section>
-        <footer>THE OPEN FIELD GUIDE · FICTIONAL CONTENT · REAL DOM · CR4WLER / MIT</footer>
+        <footer><a href="#overview">Back to the top ↑</a></footer>
       </main>
-      <aside class="lab-controls" data-cr4wler-ignore>
-        <div class="control-kicker"><i></i> SPECIMEN C–08 <span id="demo-state">READY</span></div>
-        <h2>Perfectly<br />out of order.</h2>
-        <p>Let it hunt. Follow the trail.<br />Bring every word home.</p>
-        <label for="demo-personality">TEMPERAMENT</label
-        ><select id="demo-personality">
-          <option value="curious">✦ Curious — widow</option>
-          <option value="dreamy">☾ Dreamy — orb-weaver</option>
-          <option value="feral">↯ Feral — jumping spider</option>
-        </select>
-        <p id="demo-description" class="type-description" role="status">
-          Long legs. Tiny detective. Every precise little bite is strictly for research.
-        </p>
-        <div class="slider-label">
-          <label for="demo-intensity">INTENSITY</label><output id="demo-level">55%</output>
-        </div>
-        <input id="demo-intensity" type="range" min="0" max="100" value="55" /><label
-          class="follow-toggle"
-          for="demo-follow"
-          ><span
-            >Follow my cursor<small class="pointer-guidance" data-copy="pointerHelp"
-              >Hover to nominate a nibble. Page edges scroll.</small
-            ><small class="touch-guidance" data-copy="touchHelp"
-              >No pointer? Your spider forages solo. Cursor guide needs a mouse or trackpad.</small
-            ></span
-          ><input type="checkbox" id="demo-follow" role="switch" /></label
-        ><button id="demo-summon" class="primary">Summon your spider <span>↗</span></button>
-        <p class="restore-help" data-copy="restoreHelp">
-          Restore / Esc sends your guest home and removes its effects.
-        </p>
-        <div class="demo-secondary">
-          <button id="demo-pause" data-copy="pause" disabled>Pause</button
-          ><button id="demo-restore" data-copy="restore" disabled>Restore</button>
-        </div>
-        <p id="demo-status" role="status" class="status">
-          A growing trail. A completely fresh start with Esc.
-        </p>
-        <div class="local-note">◎ LOCAL ONLY / NO CLICKS</div>
-      </aside>
     </div>
     <script src="playground.js"></script>
   </body>

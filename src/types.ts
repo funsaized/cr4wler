@@ -1,3 +1,16 @@
+import type { Point } from './spider';
+import type { Target } from './targets';
+import type { Fragment } from './effects';
+
+export type Approach = { target: Target; source: 'hover' | 'autonomous'; age: number } & (
+  | { phase: 'notice' | 'investigate' }
+  | { phase: 'lock' | 'prepare'; contact: Point; bounds: DOMRect }
+);
+export type Hunt =
+  | { phase: 'arrive' | 'scan' | 'settle' | 'aftermath' | 'recover' }
+  | Approach
+  | { phase: 'strike'; record: Fragment };
+
 export type Personality = 'curious' | 'feral' | 'dreamy';
 export interface Settings {
   personality: Personality;
@@ -9,38 +22,27 @@ export interface Status extends Settings {
   paused: boolean;
   reducedMotion: boolean;
   fragments: number;
-  visibleFragments?: number;
-  recordLimitReached?: boolean;
-  phase?:
-    | 'arrive'
-    | 'scan'
-    | 'notice'
-    | 'investigate'
-    | 'lock'
-    | 'prepare'
-    | 'strike'
-    | 'settle'
-    | 'aftermath'
-    | 'limit'
-    | 'quiet'
-    | 'paused'
-    | 'recover';
+  visibleFragments: number;
+  recordLimitReached: boolean;
+  phase: Hunt['phase'] | 'off' | 'occupied' | 'limit' | 'quiet' | 'paused';
 }
-export type Command = {
-  type: 'CR4WLER';
-  action: 'summon' | 'pause' | 'restore' | 'status' | 'configure';
-  settings?: Partial<Settings>;
-  firstUse?: boolean;
-};
+export type Command = { type: 'CR4WLER' } & (
+  | { action: 'summon'; settings: Settings; firstUse: boolean }
+  | { action: 'configure'; settings: Settings }
+  | { action: 'pause' | 'restore' | 'status' }
+);
+
 export const defaults: Settings = { personality: 'curious', intensity: 0.55, followMouse: false };
 export const touchOnlyMedia = '(any-hover: none) and (any-pointer: coarse)';
-export function settingsFrom(value: Partial<Settings> | null = {}): Settings {
-  value ??= {};
+export function settingsFrom(value?: Partial<Settings> | null): Settings {
+  const { personality, intensity, followMouse } = value ?? {};
   return {
-    personality: ['curious', 'feral', 'dreamy'].includes(value.personality ?? '')
-      ? value.personality!
-      : 'curious',
-    followMouse: value.followMouse === true,
-    intensity: Math.max(0, Math.min(1, Number.isFinite(value.intensity) ? value.intensity! : 0.55)),
+    personality:
+      personality === 'feral' || personality === 'dreamy' ? personality : defaults.personality,
+    followMouse: followMouse === true,
+    intensity:
+      typeof intensity === 'number' && Number.isFinite(intensity)
+        ? Math.max(0, Math.min(1, intensity))
+        : defaults.intensity,
   };
 }

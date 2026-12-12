@@ -1,4 +1,5 @@
 /** Headed installed interruption and demo first-use checks. */
+import { inspectExtension, openControls } from './inspect-extension.mjs';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import { mkdtemp, mkdir, rm, writeFile, readFile } from 'node:fs/promises';
@@ -6,11 +7,11 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { serve } from './serve.mjs';
+import { serve, serverOrigin } from './serve.mjs';
 const dir = 'artifacts/extension-evidence/first-run';
 await mkdir(dir, { recursive: true });
-const server = await serve(0),
-  base = `http://127.0.0.1:${server.address().port}`;
+const server = await serve(),
+  base = serverOrigin(server);
 const profile = await mkdtemp(join(tmpdir(), 'cr4wler-first-run-'));
 const evidence = {
   baseCommit: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
@@ -35,58 +36,25 @@ try {
   evidence.browser = context.browser().version();
   const cdp = await context.browser().newBrowserCDPSession();
   const { id } = await cdp.send('Extensions.loadUnpacked', { path: resolve('dist') });
-  const worker = context.serviceWorkers()[0] ?? (await context.waitForEvent('serviceworker'));
   const page = await context.newPage();
   const matrixVideo = page.video();
   for (const other of context.pages()) if (other !== page) await other.close();
   await page.goto(`${base}/anticipation.html?autostart=off`);
   const original = await page.locator('main').innerHTML();
-  const tab = (await cdp.send('Target.getTargets', { filter: [{ type: 'tab' }] })).targetInfos.find(
-    (t) => t.url === page.url(),
-  );
-  await cdp.send('Extensions.triggerAction', { id, targetId: tab.targetId });
-  const popup = await context.newPage();
-  await page.bringToFront();
-  await popup.goto(`chrome-extension://${id}/popup.html`);
+  const popup = await openControls(page, cdp, id);
   await popup.locator('#follow-mouse').check();
   await popup.locator('#summon').click();
   await page.bringToFront();
   await page.locator('[data-cr4wler-root] .tip button').click();
-  const debug = await context.newCDPSession(page),
-    worlds = [];
-  debug.on('Runtime.executionContextCreated', (e) => worlds.push(e.context.id));
-  await debug.send('Runtime.enable');
-  let world;
-  for (const contextId of worlds) {
-    const r = await debug.send('Runtime.evaluate', {
-      contextId,
-      expression: '!!globalThis.__cr4wler',
-      returnByValue: true,
-    });
-    if (r.result.value) world = contextId;
-  }
-  assert.ok(world);
-  const inspect = async (expression) => {
-    const r = await debug.send('Runtime.evaluate', {
-      contextId: world,
-      expression,
-      returnByValue: true,
-    });
-    if (r.exceptionDetails) throw Error(JSON.stringify(r.exceptionDetails));
-    return r.result.value;
-  };
-  const command = async (action, settings) =>
-    worker.evaluate(
-      async ({ tabId, action, settings }) =>
-        chrome.tabs.sendMessage(tabId, { type: 'CR4WLER', action, settings }),
-      {
-        tabId: await popup.evaluate(async () => {
-          const [t] = await chrome.tabs.query({ active: true, currentWindow: true });
-          return t.id;
-        }),
-        action,
-        settings,
+  const debug = await context.newCDPSession(page);
+  const inspect = await inspectExtension(debug);
+  const command = (action, settings) =>
+    popup.evaluate(
+      async ({ action, settings }) => {
+        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        return chrome.tabs.sendMessage(tab.id, { type: 'CR4WLER', action, settings });
       },
+      { action, settings },
     );
   // All actions go through the installed controller or actual dock button handler.
   // Inspection reads the real phase; no seeded clock, geometry or substitute animation.
@@ -125,7 +93,7 @@ try {
       let paused;
       while (Date.now() < deadline) {
         paused = await inspect(
-          `(() => {const e=__cr4wler;if(e.mode!==${JSON.stringify(stage)})return null;e.root.querySelector('.pause').click();return {phase:e.mode,time:e.time,phaseTime:e.phaseTime,count:e.fragments.length,current:e.current?.progress ?? null,paused:e.status().paused};})()`,
+          `(() => {const e=__cr4wler;if(e.mode!==${JSON.stringify(stage)})return null;e.host.shadowRoot.querySelector('.pause').click();return {phase:e.mode,time:e.time,phaseTime:e.phaseTime,count:e.fragments.length,current:e.current?.progress ?? null,paused:e.status().paused};})()`,
         );
         if (paused) break;
         await page.waitForTimeout(8);
@@ -146,7 +114,7 @@ try {
       assert.equal(await page.locator('[data-cr4wler-root]').count(), 1);
       assert.equal((await command('status')).paused, true);
       // Double Restore is idempotent, and no animation work resurrects it.
-      await inspect("__cr4wler.root.querySelector('.restore').click()");
+      await inspect("__cr4wler.host.shadowRoot.querySelector('.restore').click()");
       await command('restore');
       await page.waitForTimeout(50);
       assert.equal(await page.locator('[data-cr4wler-root]').count(), 0);
@@ -166,22 +134,23 @@ try {
   assert.equal(await demo.locator('[data-cr4wler-root]').count(), 1);
   await demo.waitForTimeout(1500);
   await demo.screenshot({ caret: 'initial', path: `${dir}/site-first-use.png` });
-  await demo.locator('[data-cr4wler-root] .tip button').focus();
-  await demo.keyboard.press('Enter');
+  assert.equal(await demo.locator('[data-cr4wler-root] .tip').count(), 0);
   for (const species of ['curious', 'dreamy', 'feral']) {
+    await demo.locator('#settings summary').click();
     await demo.locator('#demo-personality').selectOption(species);
     await demo.locator('#demo-follow').check();
+    await demo.keyboard.press('Escape');
     await demo.mouse.move(480, 410);
     await demo.waitForTimeout(1600);
-    await demo.locator('#demo-pause').focus();
+    await demo.locator('[data-cr4wler-root] .pause').focus();
     await demo.keyboard.press('Enter');
-    assert.equal(await demo.locator('#demo-pause').innerText(), 'Resume');
+    assert.equal(await demo.locator('[data-cr4wler-root] .pause').innerText(), 'Resume');
     await demo.screenshot({ caret: 'initial', path: `${dir}/site-${species}.png` });
     await demo.keyboard.press('Enter');
   }
   await demo.locator('#fixture-input').fill('My edited note survives Restore');
   await demo.locator('#fixture-editor').fill('My editable words survive too');
-  await demo.locator('#demo-restore').click();
+  await demo.locator('[data-cr4wler-root] .restore').click();
   assert.equal(
     await demo.locator('#fixture-input').inputValue(),
     'My edited note survives Restore',
@@ -210,18 +179,15 @@ try {
       ),
       true,
     );
-    assert.match(
-      await mobile.locator('[data-cr4wler-root] .tip').innerText(),
-      /explores on its own/,
-    );
-    assert.match(await mobile.locator('.follow-toggle').innerText(), /mouse or trackpad/);
+    assert.equal(await mobile.locator('[data-cr4wler-root] .tip').count(), 0);
     await mobile.screenshot({ caret: 'initial', path: `${dir}/site-touch-${width}-first-use.png` });
     await mobile.locator('[data-cr4wler-root] .pause').tap();
     // Let Chrome's transient touch highlight fade before the stable paused pixels.
     await mobile.waitForTimeout(350);
-    assert.equal(await mobile.locator('#demo-pause').innerText(), 'Resume');
+    assert.equal(await mobile.locator('[data-cr4wler-root] .pause').innerText(), 'Resume');
+    await mobile.locator('#settings summary').tap();
     assert.equal(await mobile.locator('#demo-description').isVisible(), true);
-    assert.equal(await mobile.locator('.restore-help').isVisible(), true);
+    assert.match(await mobile.locator('.follow-toggle').innerText(), /mouse or trackpad/);
     for (const species of ['curious', 'dreamy', 'feral']) {
       await mobile.locator('#demo-personality').selectOption(species);
       await mobile.screenshot({
@@ -253,7 +219,6 @@ try {
           };
           return {
             dock: rect('.dock'),
-            hint: rect('.tip'),
             pause: rect('.pause'),
             restore: rect('.restore'),
             activity: rect('.activity'),
@@ -262,7 +227,8 @@ try {
         });
         assert.ok(bounds.dock.width >= width - 25 && bounds.dock.right <= width);
         assert.ok(bounds.activity.width >= 100);
-        assert.ok(bounds.hint.bottom + 8 <= bounds.dock.y);
+        const panel = await mobile.locator('.settings-panel').boundingBox();
+        assert.ok(panel.y + panel.height < bounds.dock.y);
         for (const button of [bounds.pause, bounds.restore])
           assert.ok(button.height >= 44 && button.width >= 44);
         assert.equal(bounds.overflow, false);
@@ -278,9 +244,9 @@ try {
         evidence.touchLayout.push({ width, species, longActivityCopy: long, bounds });
       }
     }
-    await mobile.locator('[data-cr4wler-root] .tip button').tap();
+    await mobile.locator('#settings summary').tap();
     await mobile.locator('[data-cr4wler-root] .pause').tap();
-    assert.equal(await mobile.locator('#demo-pause').innerText(), 'Pause');
+    assert.equal(await mobile.locator('[data-cr4wler-root] .pause').innerText(), 'Pause');
     await mobile.locator('[data-cr4wler-root] .pause').tap();
     await mobile.locator('[data-cr4wler-root] .restore').tap();
     assert.equal(await mobile.locator('[data-cr4wler-root]').count(), 0);
@@ -297,7 +263,7 @@ try {
     keyboard: true,
     editableFields: true,
     reloadPreferences: true,
-    hintOnce: true,
+    inlineHelp: true,
     touch: true,
     reducedMotion: true,
   };

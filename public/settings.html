@@ -1,0 +1,36 @@
+<details id="settings">
+  <summary aria-label="Spider settings">
+    <svg
+      width="20"
+      height="20"
+      viewBox="0 0 20 20"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.6"
+      aria-hidden="true"
+    >
+      <path d="M2 6h3m4 0h9M2 14h9m4 0h3" />
+      <circle cx="7" cy="6" r="2" />
+      <circle cx="13" cy="14" r="2" />
+    </svg>
+    <span>Settings</span>
+  </summary>
+  <div class="settings-panel">
+    <label for="demo-personality">Spider</label>
+    <select id="demo-personality"></select>
+    <p id="demo-description" class="type-description" role="status"></p>
+    <label for="demo-intensity"
+      >Speed &amp; force <output id="demo-level" for="demo-intensity"></output
+    ></label>
+    <input id="demo-intensity" type="range" min="0" max="100" value="55" />
+    <label class="follow-toggle">
+      <span
+        >Follow my cursor<small class="pointer-guidance" data-copy="pointerHelp"></small
+        ><small class="touch-guidance" data-copy="touchHelp"></small
+      ></span>
+      <input id="demo-follow" type="checkbox" role="switch" />
+    </label>
+    <p id="demo-status" role="status"></p>
+  </div>
+</details>
+<button id="demo-summon" class="primary" data-copy="summon" hidden></button>

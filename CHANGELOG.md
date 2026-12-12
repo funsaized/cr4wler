@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.0 — Point at a word
+
+- The playground starts on a letter the spider can eat, even on a small screen. Both demo pages share Settings, Pause and Restore. Summon stays in reach deep in the archive.
+- Follow my cursor takes the word under the pointer. It leaves gaps and old bites alone. A wrapped word can yield just the character you point at.
+- The spider skips transparent text and live announcements. A mark follows its word through hiding and resizing. Editing a marked source frees a slot even at the 512-mark limit.
+- The popup recognizes an existing playground visitor. It closes once the page confirms a launch, including on ordinary HTTP pages and sites that require Trusted Types.
+- The extension runs without a background script. Four test pages now live only on the local dev server.
+
 ## Chrome Web Store publication
 
 cr4wler is now available on the [Chrome Web Store](https://chromewebstore.google.com/detail/cr4wler-%E2%80%94-a-little-web-mi/bnocpddjakljegjfehmjcpjbbilonmnf). Store installation is the recommended path; the GitHub release ZIP remains available for manual installation. See [Install and upgrade](README.md#install).

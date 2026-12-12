@@ -1,18 +1,10 @@
-import { test, before, after } from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import { readFile } from 'node:fs/promises';
-import { serve } from '../scripts/serve.mjs';
-let browser, server;
-const base = 'http://127.0.0.1:4173';
-before(async () => {
-  server = await serve();
-  browser = await chromium.launch({ channel: 'chromium', headless: true });
-});
-after(async () => {
-  await browser?.close();
-  server?.close();
-});
+import { testSite } from './site.mjs';
+const { browser, base } = await testSite();
+
 const root = '[data-cr4wler-root]';
 async function fixture(options = {}) {
   const { path = '', ...contextOptions } = options;
@@ -46,16 +38,150 @@ async function automaticSite(path = '/', options = {}) {
   return page;
 }
 
+test('a visit can start and restore on HTTP and pages requiring Trusted Types', async () => {
+  const page = await browser.newPage();
+  const errors = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  try {
+    // Serve everything locally. Loopback addresses count as secure contexts in Chromium.
+    await page.route('**/*', (route) =>
+      route.request().resourceType() === 'script'
+        ? route.fulfill({ path: 'dist/playground.js', contentType: 'text/javascript' })
+        : route.fulfill({
+            contentType: 'text/html',
+            headers: { 'Content-Security-Policy': "require-trusted-types-for 'script'" },
+            body: '<!doctype html><main style="margin:150px">Silk on the windowsill</main><script src="/playground.js"></script>',
+          }),
+    );
+    for (const protocol of ['https', 'http']) {
+      await page.goto(protocol + '://article.test/?autostart=off');
+      assert.equal(await page.evaluate(() => isSecureContext), protocol === 'https');
+      await page.evaluate(() => {
+        __cr4wlerPlayground.engine.summon({ personality: 'feral' }, true);
+      });
+      await page.locator(root + ' .tip button').click();
+      await waitForPiece(page);
+      await page.locator(root + ' .restore').click();
+      assert.equal(await page.locator(root).count(), 0);
+      assert.equal(await page.locator('main').textContent(), 'Silk on the windowsill');
+    }
+    assert.deepEqual(errors, []);
+  } finally {
+    await page.close();
+  }
+});
+
+test('first phone visit fits the screen and shows a bite without scrolling', async () => {
+  for (const [width, height] of [
+    [320, 568],
+    [390, 844],
+  ]) {
+    const page = await automaticSite('/', {
+      viewport: { width, height },
+      isMobile: true,
+      hasTouch: true,
+    });
+    try {
+      const link = page.locator('.store-link');
+      assert.match(
+        await link.getAttribute('href'),
+        /^https:\/\/chromewebstore\.google\.com\/detail\/.*bnocpddjakljegjfehmjcpjbbilonmnf$/,
+      );
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
+      const store = await link.boundingBox();
+      const title = await page.locator('h1').boundingBox();
+      const dock = await page.locator(`${root} .dock`).boundingBox();
+      assert.ok(store.x >= 0 && store.x + store.width <= width);
+      assert.ok(title.y > store.y && title.y + title.height < dock.y);
+      assert.equal(await page.getByRole('button', { name: 'Pause', exact: true }).count(), 1);
+      await waitForPiece(page);
+      const bite = await page.locator(`${root} .piece`).first().boundingBox();
+      assert.ok(bite && bite.y > 0 && bite.y < dock.y);
+      assert.equal(await page.evaluate(() => scrollY), 0);
+      await page.locator(`${root} .restore`).tap();
+      assert.equal(await pieces(page), 0);
+      await page.locator('#demo-summon').tap();
+      assert.equal(await page.locator(root).count(), 1);
+      await page.setViewportSize({ width: height, height: width });
+      await page.getByLabel('Spider settings').tap();
+      const panel = page.locator('.settings-panel');
+      assert.ok(
+        await panel.evaluate(
+          (el) => el.scrollHeight === el.clientHeight && el.scrollWidth === el.clientWidth,
+        ),
+      );
+      const settings = await panel.boundingBox();
+      assert.ok(
+        settings.y + settings.height < (await page.locator(root + ' .dock').boundingBox()).y,
+      );
+    } finally {
+      await page.close();
+    }
+  }
+});
+
+test('the long page starts with readable text and can restart where you stopped', async () => {
+  const page = await automaticSite('/reference.html', {
+    viewport: { width: 320, height: 568 },
+    hasTouch: true,
+    isMobile: true,
+  });
+  try {
+    const title = await page.locator('h1').boundingBox();
+    const dock = await page.locator(`${root} .dock`).boundingBox();
+    assert.ok(title.y + title.height < dock.y, 'the title should fit above the dock');
+    await waitForPiece(page);
+    await page.evaluate(() => document.querySelector('#reference-volume-30').scrollIntoView());
+    const y = await page.evaluate(() => scrollY);
+    assert.ok(y > 20000);
+    await page.locator(`${root} .restore`).tap();
+    const summon = page.locator('#demo-summon');
+    const button = await summon.boundingBox();
+    assert.ok(button.y > 0 && button.y + button.height <= 568);
+    await page.getByLabel('Spider settings').tap();
+    await page.locator('#demo-personality').selectOption('dreamy');
+    await summon.tap();
+    assert.equal(await page.evaluate(() => scrollY), y);
+    assert.equal(await page.locator(root).getAttribute('data-personality'), 'dreamy');
+    assert.equal(await page.locator('.settings-panel').isVisible(), false);
+  } finally {
+    await page.close();
+  }
+});
+
+test('a saved mouse preference never leaves a touch-only visitor waiting for a pointer', async () => {
+  const page = await browser.newPage({
+    viewport: { width: 1024, height: 768 },
+    hasTouch: true,
+    isMobile: true,
+  });
+  try {
+    await page.addInitScript(() =>
+      localStorage.setItem('cr4wler.preferences.v1', JSON.stringify({ followMouse: true })),
+    );
+    await page.goto(base);
+    await waitForPiece(page);
+    assert.equal(
+      await page.evaluate(
+        () => JSON.parse(localStorage.getItem('cr4wler.preferences.v1')).followMouse,
+      ),
+      true,
+    );
+  } finally {
+    await page.close();
+  }
+});
+
 test('site first navigation automatically welcomes one visitor with active controls', async () => {
   for (const path of ['/', '/reference.html', '/reference.html?theme=night']) {
     const page = await automaticSite(path);
     try {
       assert.equal(await page.locator(root).count(), 1, path);
       assert.equal(await page.locator('#demo-summon').isDisabled(), true);
-      assert.equal(await page.locator('#demo-pause').isEnabled(), true);
-      assert.equal(await page.locator('#demo-restore').isEnabled(), true);
-      assert.match(await page.locator('#demo-summon').innerText(), /Your tiny menace is here/);
-      assert.match(await page.locator('#demo-status').innerText(), /Active · Exploring/);
+      assert.equal(await page.locator(`${root} .pause`).isEnabled(), true);
+      assert.equal(await page.locator(`${root} .restore`).isEnabled(), true);
+      assert.equal(await page.locator('#demo-summon').isVisible(), false);
+      assert.match(await page.locator('#demo-status').textContent(), /Active · Exploring/);
       assert.equal(await page.evaluate(() => __cr4wlerPlayground.engine.status().active), true);
     } finally {
       await page.close();
@@ -66,30 +192,30 @@ test('site first navigation automatically welcomes one visitor with active contr
 test('automatic site Pause, Resume, Reset and explicit Summon keep coherent state', async () => {
   const page = await automaticSite('/');
   try {
+    await page.locator('#settings summary').click();
     await page.locator('#demo-personality').selectOption('feral');
     await page.locator('#demo-intensity').fill('83');
     await page.locator('#demo-follow').check();
-    assert.match(await page.locator('#demo-status').innerText(), /Hover chooses/);
-    await page.locator('#demo-pause').click();
-    assert.equal(await page.locator('#demo-pause').innerText(), 'Resume');
-    assert.match(await page.locator('#demo-status').innerText(), /Paused/);
+    assert.match(await page.locator('#demo-status').textContent(), /Hover/);
+    await page.locator(`${root} .pause`).click();
+    assert.equal(await page.locator(`${root} .pause`).innerText(), 'Resume');
+    assert.match(await page.locator('#demo-status').textContent(), /Paused/);
     assert.equal(await page.evaluate(() => __cr4wlerPlayground.engine.status().paused), true);
     await page.evaluate(
       () => (globalThis.originalVisitor = document.querySelector('[data-cr4wler-root]')),
     );
-    await page.locator('#demo-pause').click();
-    assert.equal(await page.locator('#demo-pause').innerText(), 'Pause');
+    await page.locator(`${root} .pause`).click();
+    assert.equal(await page.locator(`${root} .pause`).innerText(), 'Pause');
     assert.equal(
       await page.evaluate(() => document.querySelector('[data-cr4wler-root]') === originalVisitor),
       true,
     );
-    await page.locator('#demo-restore').click();
+    await page.locator(`${root} .restore`).click();
     await page.waitForTimeout(1200);
     assert.equal(await page.locator(root).count(), 0);
     assert.equal(await page.locator('#demo-summon').isEnabled(), true);
-    assert.equal(await page.locator('#demo-pause').isDisabled(), true);
-    assert.equal(await page.locator('#demo-restore').isDisabled(), true);
-    assert.match(await page.locator('#demo-status').innerText(), /No visitor/);
+    assert.equal(await page.locator(`${root} .dock`).count(), 0);
+    assert.match(await page.locator('#demo-status').textContent(), /Summon/);
     await start(page);
     assert.equal(await page.locator(root).count(), 1);
     const status = await page.evaluate(() => __cr4wlerPlayground.engine.status());
@@ -111,6 +237,7 @@ test('site bundle reentry and control remount preserve one engine, settings and 
   page.on('pageerror', (error) => errors.push(error.message));
   try {
     await page.evaluate(() => (globalThis.originalEngine = __cr4wlerPlayground.engine));
+    await page.getByLabel('Spider settings').click();
     await page.locator('#demo-personality').selectOption('feral');
     await page.locator('#demo-intensity').fill('83');
     await page.locator('#demo-follow').check();
@@ -120,7 +247,7 @@ test('site bundle reentry and control remount preserve one engine, settings and 
     assert.equal(await page.locator(root).count(), 1);
     assert.equal(await page.locator('#reference-appendix section').count(), 60);
     assert.equal(await page.locator('#reference-appendix li').count(), 1800);
-    await page.locator('#demo-pause').click();
+    await page.locator(`${root} .pause`).click();
     assert.equal(
       await page.evaluate(() => __cr4wlerPlayground.engine.status().paused),
       true,
@@ -137,11 +264,11 @@ test('site bundle reentry and control remount preserve one engine, settings and 
     await page.evaluate(() => controlsParent.append(remountedControls));
     await page.addScriptTag({ content: code });
     assert.equal(await page.locator(root).count(), 1);
-    assert.equal(await page.locator('#demo-pause').innerText(), 'Resume');
+    assert.equal(await page.locator(`${root} .pause`).innerText(), 'Resume');
     assert.equal(await page.locator('#demo-personality').inputValue(), 'feral');
     assert.equal(await page.locator('#demo-intensity').inputValue(), '83');
     assert.equal(await page.locator('#demo-follow').isChecked(), true);
-    await page.locator('#demo-restore').click();
+    await page.locator(`${root} .restore`).click();
     await page.addScriptTag({ content: code });
     await page.waitForTimeout(1100);
     assert.equal(await page.locator(root).count(), 0, 'reentry respects Reset');
@@ -174,8 +301,8 @@ test('site waits for readiness and repeated pre-ready bundles initialize once', 
     assert.equal(await page.evaluate(() => visitorsBeforeReady), 0);
     assert.equal(await page.locator(root).count(), 1);
     assert.equal(await page.locator('#reference-appendix section').count(), 60);
-    await page.locator('#demo-pause').click();
-    assert.equal(await page.locator('#demo-pause').innerText(), 'Resume');
+    await page.locator(`${root} .pause`).click();
+    assert.equal(await page.locator(`${root} .pause`).innerText(), 'Resume');
   } finally {
     await page.close();
   }
@@ -185,7 +312,7 @@ test('site reduced-motion autostart is static, quiet and resettable', async () =
   const page = await automaticSite('/', { reducedMotion: 'reduce' });
   try {
     assert.equal(await page.locator(root).count(), 1);
-    assert.match(await page.locator('#demo-status').innerText(), /Reduced motion/);
+    assert.match(await page.locator('#demo-status').textContent(), /Reduced motion/);
     await page.waitForTimeout(200);
     const image = await page
       .locator(`${root} canvas.visitor`)
@@ -197,7 +324,7 @@ test('site reduced-motion autostart is static, quiet and resettable', async () =
     );
     assert.equal(await pieces(page), 0);
     assert.equal(await page.evaluate(() => __cr4wlerPlayground.engine.status().phase), 'quiet');
-    await page.locator('#demo-restore').click();
+    await page.locator(`${root} .restore`).click();
     assert.equal(await page.locator(root).count(), 0);
   } finally {
     await page.close();
@@ -208,8 +335,8 @@ test('site cached lifecycle restores active or paused intent, and keeps Reset of
   for (const intent of ['active', 'paused', 'reset']) {
     const page = await automaticSite('/', { reducedMotion: 'reduce' });
     try {
-      if (intent === 'paused') await page.locator('#demo-pause').click();
-      if (intent === 'reset') await page.locator('#demo-restore').click();
+      if (intent === 'paused') await page.locator(`${root} .pause`).click();
+      if (intent === 'reset') await page.locator(`${root} .restore`).click();
       await page.evaluate(() =>
         window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })),
       );
@@ -248,8 +375,8 @@ test('site real back/forward navigation never duplicates a visitor', async (t) =
     });
     await page.goto(base);
     for (const intent of ['paused', 'reset']) {
-      if (intent === 'paused') await page.locator('#demo-pause').click();
-      else await page.locator('#demo-restore').click();
+      if (intent === 'paused') await page.locator(`${root} .pause`).click();
+      else await page.locator(`${root} .restore`).click();
       const documentId = await page.evaluate(() => siteDocumentId);
       await page.goto(`${base}/reference.html`);
       assert.equal(await page.locator(root).count(), 1);
@@ -275,6 +402,7 @@ test('manifest is gesture-scoped, local-only MV3', async () => {
   const m = JSON.parse(await readFile('dist/manifest.json', 'utf8'));
   assert.equal(m.manifest_version, 3);
   assert.deepEqual(m.permissions, ['activeTab', 'scripting']);
+  assert.equal(m.background, undefined);
   assert.equal(m.host_permissions, undefined);
   assert.equal(m.content_scripts, undefined);
   assert.match(m.content_security_policy.extension_pages, /connect-src 'none'/);
@@ -284,7 +412,7 @@ test(
   'real page grabs, pause, exact restore, no actions or network',
   { timeout: 22000 },
   async () => {
-    const page = await fixture();
+    const page = await fixture({ path: '/reference.html' });
     try {
       const errors = [];
       page.on('pageerror', (e) => errors.push(e.message));
@@ -312,11 +440,11 @@ test(
           [...CSS.highlights].some(([name, h]) => name.startsWith('cr4wler-') && h.size > 0),
         ),
       );
-      await page.locator('#demo-pause').click();
+      await page.locator(`${root} .pause`).click();
       const frozen = await page.locator(`${root} .pieces`).evaluate((el) => el.innerHTML);
       await page.waitForTimeout(200);
       assert.equal(await page.locator(`${root} .pieces`).evaluate((el) => el.innerHTML), frozen);
-      await page.locator('#demo-pause').click();
+      await page.locator(`${root} .pause`).click();
       const during = await page.locator('main').evaluate((el) => ({
         html: el.innerHTML,
         rects: [...el.querySelectorAll('a,p,h1,h2')].map((e) => {
@@ -383,9 +511,17 @@ test(
           action,
         );
       assert.equal(await page.evaluate(() => listeners.length), 1);
+      await start(page);
+      const duplicate = await command('summon');
+      assert.equal(await page.locator(root).count(), 1, 'the demo and toolbar share the page');
+      assert.equal(duplicate.active, false);
+      assert.equal(duplicate.phase, 'occupied');
+      await page.keyboard.press('Escape');
+      assert.equal(await page.locator(root).count(), 0);
       await command('summon');
       await command('summon');
       assert.equal(await page.locator(root).count(), 1);
+      assert.equal(await page.locator('#demo-summon').isVisible(), false);
       await waitForPiece(page);
       await command('restore');
       await command('restore');
@@ -448,7 +584,7 @@ test(
       await start(page);
       await waitForPiece(page);
       await page.locator(`${root} .piece`).nth(1).waitFor({ state: 'attached' });
-      await page.locator('#demo-pause').click();
+      await page.locator(`${root} .pause`).click();
       // Active projections may mount first after virtualization; persistence is identity,
       // including multiplicity, rather than incidental overlay DOM order.
       const ids = await page
@@ -598,12 +734,14 @@ test('popup controls dispatch settings and handle restricted pages', async () =>
   try {
     await page.addInitScript(() => {
       globalThis.sent = [];
+      const liveSettings = { personality: 'curious', intensity: 0.55, followMouse: false };
       globalThis.active = false;
       globalThis.chrome = {
         extension: { getViews: () => [] },
         tabs: {
           query: async () => [{ id: 7 }],
           sendMessage: async (id, message) => {
+            Object.assign(liveSettings, message.settings);
             sent.push({ id, ...message });
             if (message.action === 'summon') globalThis.active = true;
             if (message.action === 'restore') globalThis.active = false;
@@ -612,7 +750,7 @@ test('popup controls dispatch settings and handle restricted pages', async () =>
               paused: message.action === 'pause',
               reducedMotion: false,
               fragments: 0,
-              ...message.settings,
+              ...liveSettings,
             };
           },
         },
@@ -620,6 +758,8 @@ test('popup controls dispatch settings and handle restricted pages', async () =>
       };
     });
     await page.goto(`${base}/popup.html`);
+    assert.equal(await page.locator('#pause').isVisible(), false);
+    assert.equal(await page.locator('#restore').isVisible(), false);
     await assertFits();
     for (const name of ['Dreamy', 'Curious', 'Feral']) {
       await page.getByRole('button', { name }).click();
@@ -629,6 +769,7 @@ test('popup controls dispatch settings and handle restricted pages', async () =>
     await page.locator('#summon').click();
     assert.equal(await page.locator('#summon').isDisabled(), true);
     assert.equal(await page.locator('#pause').isDisabled(), false);
+    assert.equal(await page.locator('#summon').isVisible(), false);
     await assertFits();
     assert.equal(
       (await page.evaluate(() => sent.find((x) => x.action === 'summon'))).settings.personality,
@@ -661,6 +802,7 @@ async function popupFixture({ mode = 'success', toolbar = true } = {}) {
       globalThis.closeCount = 0;
       globalThis.injections = 0;
       globalThis.sent = [];
+      const liveSettings = { personality: 'curious', intensity: 0.55, followMouse: false };
       globalThis.active = ['already-active', 'delayed-status'].includes(mode);
       window.close = () => closeCount++;
       globalThis.chrome = {
@@ -676,6 +818,7 @@ async function popupFixture({ mode = 'success', toolbar = true } = {}) {
         tabs: {
           query: async () => [{ id: 7 }],
           sendMessage: async (id, message) => {
+            Object.assign(liveSettings, message.settings);
             sent.push({ id, ...structuredClone(message) });
             if (message.action === 'status' && failureMode === 'delayed-status') {
               await new Promise((resolve) => (globalThis.finishStatus = resolve));
@@ -702,7 +845,7 @@ async function popupFixture({ mode = 'success', toolbar = true } = {}) {
               paused: false,
               reducedMotion: false,
               fragments: 0,
-              ...message.settings,
+              ...liveSettings,
             };
           },
         },
@@ -747,21 +890,66 @@ test('delayed opening status cannot replace intensity while its slider is being 
   }
 });
 
+test('settings close on outside input or Escape, then Escape restores without losing the reply', async () => {
+  const page = await automaticSite('/');
+  try {
+    const menu = page.getByLabel('Spider settings');
+    const field = page.locator('#demo-personality');
+    await menu.click();
+    await field.selectOption('dreamy');
+    assert.equal(await field.isVisible(), true);
+    await page.keyboard.press('Escape');
+    assert.equal(await field.isVisible(), false);
+    assert.equal(await menu.evaluate((el) => el === document.activeElement), true);
+    assert.equal(await page.locator(root).count(), 1);
+    await menu.click();
+    await page.locator('h1').click();
+    assert.equal(await field.isVisible(), false);
+    await page.locator('#fixture-editor').fill('Bring the spider to class.');
+    await page.keyboard.press('Escape');
+    assert.equal(await page.locator(root).count(), 0);
+    assert.equal(await page.locator('#fixture-editor').innerText(), 'Bring the spider to class.');
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'fixture-editor');
+    const summon = page.locator('#demo-summon');
+    await summon.focus();
+    await page.keyboard.press('Enter');
+    assert.equal(
+      await page.locator(`${root} .pause`).evaluate((button) => button.matches(':focus')),
+      true,
+    );
+    await page.keyboard.press('Tab');
+    await page.keyboard.press('Enter');
+    assert.equal(await page.locator(root).count(), 0);
+    assert.equal(await summon.evaluate((button) => button.matches(':focus')), true);
+  } finally {
+    await page.close();
+  }
+});
+
+// Exercise the same first-use note that the toolbar explicitly requests on launch.
+async function firstUse(options) {
+  const page = await fixture(options);
+  await page.evaluate(() => __cr4wlerPlayground.engine.summon(undefined, true));
+  return page;
+}
+
 test('mobile dock uses the available width with tappable buttons and a separate hint', async () => {
   for (const width of [320, 390]) {
-    const page = await automaticSite('/', {
+    const page = await firstUse({
       viewport: { width, height: 844 },
       isMobile: true,
       hasTouch: true,
       reducedMotion: 'reduce',
     });
     try {
-      await page.locator('#demo-pause').tap();
+      await page.locator(`${root} .pause`).tap();
+      await page.locator('#settings summary').tap();
       for (const species of ['curious', 'dreamy', 'feral']) {
         await page.locator('#demo-personality').selectOption(species);
+        const original = await page.locator(`${root} .pause`).boundingBox();
         for (const activity of [
           `${species} · 0 marks · paused · eight feet up`,
-          `${species} · 512 marks · scrapbook full · Restore to explore again`,
+          `✦ ${species} · 511 marks · browsing the evidence buffet`,
           `${species} · quiet visitor · highlights unavailable`,
         ]) {
           await page.locator(`${root} .activity`).evaluate((element, text) => {
@@ -792,6 +980,7 @@ test('mobile dock uses the available width with tappable buttons and a separate 
           assert.ok(bounds.dock.width >= width - 25, JSON.stringify(bounds));
           assert.ok(bounds.dock.x >= 0 && bounds.dock.right <= bounds.viewport);
           assert.ok(bounds.activity.width >= 100, JSON.stringify(bounds));
+          assert.equal(bounds.pause.y, original.y, 'new messages must not move the buttons');
           assert.ok(
             bounds.hint.bottom + 8 <= bounds.dock.y,
             'hint stays above even a wrapping dock',
@@ -815,31 +1004,31 @@ test('guidance follows input capability rather than viewport size, and touch nev
     [390, true],
     [1440, true],
   ]) {
-    const page = await automaticSite('/', {
+    const page = await firstUse({
       viewport: { width, height: 900 },
       hasTouch: touch,
       isMobile: touch,
     });
     try {
       const hint = await page.locator(`${root} .tip`).innerText();
+      await page.locator('#settings summary').click();
       const follow = await page.locator('.follow-toggle').innerText();
       if (touch) {
-        assert.match(hint, /forages on its own/);
+        assert.match(hint, /on its own/);
         assert.match(hint, /Pause/);
         assert.doesNotMatch(hint, /Enable.*Follow/);
         assert.match(follow, /mouse or trackpad/);
-        assert.match(follow, /No pointer.*forages solo/);
-        await page.locator('#demo-follow').check();
-        assert.match(await page.locator('#demo-status').innerText(), /Exploring.*pointer/);
+        assert.equal(await page.locator('#demo-follow').isDisabled(), true);
+        assert.match(await page.locator('#demo-status').textContent(), /Exploring/);
         await page.evaluate(() => {
           window.dispatchEvent(
             new PointerEvent('pointermove', { pointerType: 'touch', clientX: 80, clientY: 80 }),
           );
         });
-        assert.equal(await page.locator(root).getAttribute('data-pointer-active'), 'false');
+        assert.equal(await page.evaluate(() => __cr4wlerPlayground.engine.pointerActive), false);
       } else {
-        assert.match(hint, /Enable.*Follow my cursor/);
-        assert.match(follow, /Hover to nominate/);
+        assert.match(hint, /Follow my cursor/);
+        assert.match(follow, /Hover/);
       }
       await page.locator(`${root} .tip button`).focus();
       await page.keyboard.press('Enter');
@@ -866,6 +1055,8 @@ test('Summon closes the toolbar popup once, only after injection and active ackn
     await page.locator('#intensity').fill('83');
     await page.locator('#summon').click();
     await page.waitForFunction(() => typeof finishInjection === 'function');
+    assert.equal(await page.locator('#intensity').isDisabled(), true);
+    assert.equal(await page.locator('#summon').isDisabled(), true);
     await page.locator('#summon').dispatchEvent('click');
     assert.equal(await page.evaluate(() => injections), 1);
     assert.equal(await page.evaluate(() => closeCount), 0);
@@ -926,6 +1117,11 @@ test('active-status checks and popup pages opened as tabs do not close their win
   for (const options of [{ mode: 'already-active' }, { toolbar: false }]) {
     const page = await popupFixture(options);
     try {
+      assert.deepEqual(await page.evaluate(() => sent[0]), {
+        id: 7,
+        type: 'CR4WLER',
+        action: 'status',
+      });
       if (options.toolbar === false) {
         await page.locator('#summon').click();
         await page.waitForFunction(() => active);
@@ -1034,30 +1230,25 @@ test(
       await page.locator('main').evaluate((el) => (el.dataset.cr4wlerIgnore = ''));
       await start(page);
       await page.waitForTimeout(2100);
-      const visitor = page.locator(`${root} canvas.visitor`);
       await page.mouse.move(340, 650, { steps: 10 });
       await page.waitForTimeout(250);
-      assert.equal(await visitor.getAttribute('data-motion'), 'explore');
-      const initial = await visitor.evaluate((el) => ({
-        x: +el.dataset.bodyX,
-        y: +el.dataset.bodyY,
-      }));
+      assert.equal(await page.evaluate(() => __cr4wlerPlayground.engine.pointerActive), false);
+      const initial = await bodyPoint(page);
+      await page.locator('#settings summary').click();
       await page.locator('#demo-follow').check();
       await page.mouse.move(340, 650, { steps: 10 });
       await page.waitForTimeout(1700);
-      assert.equal(await visitor.getAttribute('data-motion'), 'follow');
-      const followed = await visitor.evaluate((el) => ({
-        x: +el.dataset.bodyX,
-        y: +el.dataset.bodyY,
-      }));
+      assert.equal(await page.evaluate(() => __cr4wlerPlayground.engine.pointerActive), true);
+      const followed = await bodyPoint(page);
       assert.ok(
         Math.hypot(followed.x - initial.x, followed.y - initial.y) < 35,
         'ineligible space must not pull the spider toward the pointer',
       );
       await page.locator('#demo-follow').uncheck();
+      await page.locator('#settings summary').click();
       await page.mouse.move(900, 200, { steps: 10 });
       await page.waitForTimeout(300);
-      assert.equal(await visitor.getAttribute('data-motion'), 'explore');
+      assert.equal(await page.evaluate(() => __cr4wlerPlayground.engine.pointerActive), false);
       await page.keyboard.press('Escape');
     } finally {
       await page.close();
@@ -1076,6 +1267,7 @@ async function hoverFixture(personality = 'curious') {
       <label style="position:absolute;top:700px">Protected note<input id="hover-input" value="Do not change this" /></label>
     </section>`;
   });
+  await page.locator('#settings summary').click();
   await page.locator('#demo-personality').selectOption(personality);
   await page.locator('#demo-follow').check();
   await start(page);
@@ -1104,9 +1296,7 @@ async function maskedAims(page) {
   );
 }
 async function bodyPoint(page) {
-  return page
-    .locator(`${root} canvas.visitor`)
-    .evaluate((el) => ({ x: +el.dataset.bodyX, y: +el.dataset.bodyY }));
+  return page.evaluate(() => __cr4wlerPlayground.engine.spider.position);
 }
 
 test(
@@ -1123,7 +1313,7 @@ test(
       await page.mouse.move(box.x + box.width / 2, box.y + box.height + 25);
       await page.waitForTimeout(2200);
       assert.deepEqual(await maskedAims(page), []);
-      assert.equal(await page.locator(root).getAttribute('data-candidate'), '');
+      assert.equal(await page.evaluate(() => __cr4wlerPlayground.engine.candidate), null);
       await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
       await selectedAim(page, 'aim-b');
       await page.waitForFunction(
@@ -1138,7 +1328,7 @@ test(
       );
       await page.waitForTimeout(2200);
       assert.deepEqual(await maskedAims(page), ['aim-b']);
-      assert.equal(await page.locator(root).getAttribute('data-candidate'), '');
+      assert.equal(await page.evaluate(() => __cr4wlerPlayground.engine.candidate), null);
       await page.mouse.move(box.x + box.width / 2, box.y - 20);
       await page.waitForTimeout(1200);
       assert.deepEqual(await maskedAims(page), ['aim-b']);
@@ -1268,6 +1458,7 @@ test(
   async () => {
     const page = await fixture({ path: '/reference.html' });
     try {
+      await page.getByLabel('Spider settings').click();
       await page.locator('#demo-follow').check();
       await start(page);
       await page.evaluate(() => scrollTo(0, 3500));
@@ -1321,6 +1512,7 @@ test(
   async () => {
     const page = await fixture({ path: '/reference.html?theme=night' });
     try {
+      await page.getByLabel('Spider settings').click();
       await page.locator('#demo-follow').check();
       await start(page);
       await page.evaluate(() => scrollTo(0, 3500));
@@ -1423,12 +1615,9 @@ async function auditRig(page) {
       types: [],
     };
     function sample() {
-      const canvas = document
-        .querySelector('[data-cr4wler-root]')
-        ?.shadowRoot?.querySelector('canvas.visitor');
-      if (canvas?.dataset.rig) {
-        const d = JSON.parse(canvas.dataset.rig),
-          a = rigAudit;
+      const d = __cr4wlerPlayground.engine.spider?.diagnostics;
+      if (d) {
+        const a = rigAudit;
         a.samples++;
         a.finite &&= d.finite;
         a.maxReachRatio = Math.max(a.maxReachRatio, d.maxReach / d.reachLimit);
@@ -1442,16 +1631,13 @@ async function auditRig(page) {
   });
 }
 async function rig(page) {
-  return page.locator(`${root} canvas.visitor`).evaluate((el) => JSON.parse(el.dataset.rig));
+  return page.evaluate(() => __cr4wlerPlayground.engine.spider.diagnostics);
 }
 async function assertRecovered(page, minRecoveries = 0) {
   await page.waitForFunction(
     (minRecoveries) => {
-      const c = document
-        .querySelector('[data-cr4wler-root]')
-        ?.shadowRoot?.querySelector('canvas.visitor');
-      if (!c?.dataset.rig) return false;
-      const r = JSON.parse(c.dataset.rig);
+      const r = __cr4wlerPlayground.engine.spider?.diagnostics;
+      if (!r) return false;
       return (
         r.recoveries >= minRecoveries &&
         r.recovery === 'none' &&
@@ -1482,6 +1668,7 @@ test(
         await page.evaluate(() => document.querySelector('#reference-volume-8').scrollIntoView());
         const originalY = await page.evaluate(() => scrollY);
         const original = await page.locator('main').innerHTML();
+        await page.getByLabel('Spider settings').click();
         await page.locator('#demo-personality').selectOption(personality);
         await start(page);
         await waitForPiece(page);
@@ -1559,6 +1746,7 @@ test(
       await page.evaluate(() => document.querySelector('#reference-volume-8').scrollIntoView());
       const originalY = await page.evaluate(() => scrollY),
         html = await page.locator('main').innerHTML();
+      await page.getByLabel('Spider settings').click();
       await page.locator('#demo-personality').selectOption('dreamy');
       await page.locator('#demo-follow').check();
       await start(page);
@@ -1567,7 +1755,7 @@ test(
       await page.waitForFunction(
         () => document.querySelector('[data-cr4wler-root]')?.dataset.phase === 'strike',
       );
-      const id = await page.locator(root).getAttribute('data-strike-record');
+      const id = await page.evaluate(() => String(__cr4wlerPlayground.engine.current.id));
       const recoveries = (await rig(page)).recoveries;
       await page.evaluate(() => scrollBy(0, 6000));
       // The pre-scroll canvas pose also looks settled until the next animation frame.
@@ -1607,6 +1795,7 @@ test(
       await waitForPiece(page);
       await page.locator(`${root} .pause`).click();
       await auditRig(page);
+      await page.getByLabel('Spider settings').click();
       for (const personality of ['feral', 'dreamy', 'curious']) {
         await page.locator('#demo-personality').selectOption(personality);
         for (const y of [32000, 3000, 60000, 0]) {
@@ -1620,6 +1809,7 @@ test(
         assert.ok(r.maxReach <= r.reachLimit + 0.01);
         await page.setViewportSize({ width: 1440, height: 1000 });
       }
+      await page.getByLabel('Spider settings').click();
       await page.emulateMedia({ reducedMotion: 'reduce' });
       await page.waitForTimeout(100);
       const count = await page.locator(root).getAttribute('data-fragments');
@@ -1648,6 +1838,7 @@ test(
     const page = await fixture({ path: '/reference.html' });
     try {
       await page.evaluate(() => scrollTo(0, 3500));
+      await page.getByLabel('Spider settings').click();
       await page.locator('#demo-follow').check();
       await start(page);
       await page.mouse.move(600, 995);
@@ -1657,9 +1848,11 @@ test(
       const y = await page.evaluate(() => scrollY);
       await page.waitForTimeout(1200);
       assert.equal(await page.evaluate(() => scrollY), y);
-      assert.equal(await page.locator(root).getAttribute('data-edge-velocity'), '0.0');
+      assert.equal(await page.evaluate(() => __cr4wlerPlayground.engine.edgeVelocity), 0);
+      await page.getByLabel('Spider settings').click();
       await page.locator('#demo-follow').uncheck();
       await page.locator('#demo-follow').check();
+      await page.getByLabel('Spider settings').click();
       await page.evaluate(() => dispatchEvent(new Event('blur')));
       await page.evaluate(() => dispatchEvent(new Event('focus')));
       await page.waitForTimeout(350);
@@ -1673,28 +1866,23 @@ test(
   },
 );
 
-test('site preferences persist across reload/navigation/tabs, with one dismissible hint and live dock controls', async () => {
+test('site preferences persist across reload/navigation/tabs, with one visible set of controls', async () => {
   const context = await browser.newContext({ reducedMotion: 'reduce' });
   const page = await context.newPage();
   try {
     await page.goto(base);
-    assert.equal(await page.locator(`${root} .tip`).count(), 1);
-    await page.locator(`${root} .tip button`).focus();
-    await page.keyboard.press('Enter');
     assert.equal(await page.locator(`${root} .tip`).count(), 0);
-    assert.equal(
-      await page.locator(`${root} .pause`).evaluate((el) => el === el.getRootNode().activeElement),
-      true,
-    );
+    await page.locator('#settings summary').click();
     await page.locator('#demo-personality').selectOption('dreamy');
     await page.locator('#demo-intensity').fill('79');
     await page.locator('#demo-follow').check();
     await page.locator(`${root} .pause`).click();
-    assert.equal(await page.locator('#demo-pause').innerText(), 'Resume');
+    assert.equal(await page.locator(`${root} .pause`).innerText(), 'Resume');
     const canvas = await page.locator(`${root} canvas.visitor`).evaluate((c) => c.toDataURL());
+    await page.locator('#settings summary').click();
     await page.locator('#demo-personality').selectOption('feral');
     assert.equal(await page.locator(root).count(), 1);
-    assert.equal(await page.locator('#demo-pause').innerText(), 'Resume');
+    assert.equal(await page.locator(`${root} .pause`).innerText(), 'Resume');
     assert.notEqual(
       await page.locator(`${root} canvas.visitor`).evaluate((c) => c.toDataURL()),
       canvas,
@@ -1709,10 +1897,15 @@ test('site preferences persist across reload/navigation/tabs, with one dismissib
     assert.equal(await page.locator('#demo-personality').inputValue(), 'feral');
     assert.equal(await page.locator('#demo-intensity').inputValue(), '79');
     assert.equal(await page.locator('#demo-follow').isChecked(), true);
-    assert.equal(await page.locator('#demo-pause').innerText(), 'Pause', 'pause is per document');
+    assert.equal(
+      await page.locator(`${root} .pause`).innerText(),
+      'Pause',
+      'pause is per document',
+    );
     const tab = await context.newPage();
     await tab.goto(`${base}/reference.html`);
     assert.equal(await tab.locator('#demo-personality').inputValue(), 'feral');
+    await tab.getByLabel('Spider settings').click();
     await tab.locator('#demo-personality').selectOption('curious');
     assert.equal(
       await page.locator('#demo-personality').inputValue(),
@@ -1738,7 +1931,7 @@ test('corrupt and denied preference storage cannot block demo controls or restor
       await page.goto(base);
       assert.equal(await page.locator(root).count(), 1);
       assert.equal(await page.locator('#demo-personality').inputValue(), 'curious');
-      await page.locator('#demo-restore').click();
+      await page.locator(`${root} .restore`).click();
       assert.equal(await page.locator(root).count(), 0);
     } finally {
       await page.close();
@@ -1752,8 +1945,9 @@ test('corrupt and denied preference storage cannot block demo controls or restor
       };
     });
     await page.goto(base);
+    await page.locator('#settings summary').click();
     await page.locator('#demo-personality').selectOption('dreamy');
-    await page.locator('#demo-restore').click();
+    await page.locator(`${root} .restore`).click();
     assert.equal(await page.locator(root).count(), 0);
     await page.locator('#demo-summon').click();
     assert.equal(await page.locator(root).count(), 1);

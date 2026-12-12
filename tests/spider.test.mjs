@@ -26,7 +26,7 @@ test('a planted foot left near transverse reach after a grip cannot trap the nex
   const target = { x: 1130, y: 500 };
   for (let frame = 0; frame < 180; frame++) {
     const before = spider.legs.map((l) => ({ foot: { ...l.foot }, swing: l.stepping }));
-    spider.update(1 / 60, frame / 60, target, opts);
+    spider.update(1 / 60, target, opts);
     spider.render();
     for (const [i, l] of spider.legs.entries())
       if (!before[i].swing)
@@ -45,7 +45,7 @@ function walker(personality) {
   const ctx = new Proxy({}, { get: () => () => ({ addColorStop() {} }) });
   const spider = new Spider({ getContext: () => ctx, style: {}, dataset: {} });
   spider.resize(1600, 1000);
-  spider.update(0, 0, { x: 800, y: 500 }, { personality, intensity: 0.6, reducedMotion: true });
+  spider.update(0, { x: 800, y: 500 }, { personality, intensity: 0.6, reducedMotion: true });
   spider.age = 2;
   // Isolate walking from the jumping spider's separately tested hunt hops.
   spider.hopCooldown = Infinity;
@@ -58,19 +58,18 @@ for (const personality of ['curious', 'dreamy', 'feral']) {
       const spider = walker(personality);
       const opts = { personality, intensity: 0.6, reducedMotion: false };
       let steps = 0;
-      let time = 0;
       const advance = (target, seconds, extra = {}) => {
         for (let frame = 0; frame < seconds / dt; frame++) {
           const before = spider.legs.map((l) => ({ foot: { ...l.foot }, stepping: l.stepping }));
-          spider.update(dt, (time += dt), target, { ...opts, ...extra });
+          spider.update(dt, target, { ...opts, ...extra });
           spider.render();
-          const supports = spider.legs.filter((l, i) => !l.stepping && i !== spider.gripLeg);
+          const supports = spider.legs.filter((l) => !l.stepping && l !== spider.claw?.leg);
           assert.ok(supports.length >= 4, 'at least four load-bearing contacts');
           for (const side of [-1, 1]) {
             assert.ok(supports.filter((l) => l.side === side).length >= 2, 'support on both sides');
           }
           for (const [i, leg] of spider.legs.entries()) {
-            if (!before[i].stepping && i !== spider.gripLeg) {
+            if (!before[i].stepping && leg !== spider.claw?.leg) {
               assert.deepEqual(
                 leg.foot,
                 before[i].foot,
@@ -78,7 +77,7 @@ for (const personality of ['curious', 'dreamy', 'feral']) {
               );
               if (leg.stepping) steps++;
             }
-            if (!leg.stepping && i !== spider.gripLeg) assert.equal(leg.lift, 0);
+            if (!leg.stepping && leg !== spider.claw?.leg) assert.equal(leg.lift, 0);
             if (leg.stepping) {
               assert.ok(
                 !spider.legs.some(
@@ -123,8 +122,8 @@ for (const personality of ['curious', 'dreamy', 'feral']) {
       assert.deepEqual(spider.feet, feet, 'idle expression must not wave walking legs');
       const grip = { point: { x: stop.x + 20, y: stop.y - 35 }, progress: 0.5, color: '#fff' };
       advance(stop, 1, { grip });
-      assert.ok(spider.gripCaptured);
-      assert.deepEqual(spider.legs[spider.gripLeg].foot, grip.point);
+      assert.ok(spider.claw?.progress === 1);
+      assert.deepEqual(spider.claw.leg.foot, grip.point);
       advance(stop, 2);
       assert.ok(
         spider.legs.every((l) => !l.stepping),
@@ -149,7 +148,6 @@ test('faster travel lengthens forward strides and increases cadence for every sp
         const before = spider.legs.map((l) => l.stepping);
         spider.update(
           1 / 60,
-          frame / 60,
           { x: 800 + ((frame + 1) * speed) / 60, y: 500 },
           { personality, intensity: 0.6, reducedMotion: false },
         );
@@ -191,18 +189,18 @@ test('mid-stride turns, reversals and grips retain support on compact and full-s
           to: { ...l.to },
           stepping: l.stepping,
         }));
-        spider.update(1 / 60, frame / 60, target, { ...opts, grip });
+        spider.update(1 / 60, target, { ...opts, grip });
         spider.render();
-        if (spider.gripCaptured) captures++;
+        if (spider.claw?.progress === 1) captures++;
         for (const side of [-1, 1]) {
           assert.ok(
-            spider.legs.filter((l, i) => l.side === side && !l.stepping && i !== spider.gripLeg)
+            spider.legs.filter((l) => l.side === side && !l.stepping && l !== spider.claw?.leg)
               .length >= 2,
             `${personality}: grip must wait for same-side support`,
           );
         }
         for (const [i, leg] of spider.legs.entries()) {
-          if (i === spider.gripLeg) continue;
+          if (leg === spider.claw?.leg) continue;
           if (!before[i].stepping)
             assert.deepEqual(leg.foot, before[i].foot, 'turning cannot drag a contact');
           if (before[i].stepping && leg.stepping)
@@ -226,7 +224,7 @@ test('swing folds knees and ankles smoothly without stretching bones or moving c
   for (const personality of ['curious', 'dreamy', 'feral']) {
     const spider = new Spider({ getContext: () => ctx, style: {}, dataset: {} });
     spider.resize(1000, 700);
-    spider.update(0, 0, { x: 500, y: 350 }, { personality, intensity: 0.6, reducedMotion: true });
+    spider.update(0, { x: 500, y: 350 }, { personality, intensity: 0.6, reducedMotion: true });
     spider.render();
     const contacts = spider.legs.map((leg) => ({ ...leg.foot }));
     const knees = spider.legs.map((leg) => ({ ...leg.knee }));

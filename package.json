@@ -1,6 +1,6 @@
 {
   "name": "cr4wler",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "private": true,
   "description": "A tiny neon troublemaker for the open web.",
   "license": "MIT",
@@ -11,7 +11,7 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "npm run build && node --test tests/*.test.mjs",
+    "test": "npm run build && node --test --test-concurrency=2 tests/*.test.mjs",
     "dev": "npm run build && node scripts/serve.mjs",
     "package": "npm run build && python3 scripts/package.py",
     "test:extension": "npm run build && node scripts/extension-check.mjs",

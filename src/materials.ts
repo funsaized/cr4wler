@@ -1,4 +1,4 @@
-import type { Target } from './targets';
+import type { ObjectTarget } from './targets';
 import { materialGeometry } from './paint-geometry';
 
 export const BITMAP_PIXEL_LIMIT = 1024 * 1024;
@@ -13,9 +13,9 @@ export interface MaterialPaint {
 /** No fetching, HTML cloning or page writes. Only the active material is sampled.
  * Cross-origin images (even CORS-enabled ones) get an honest outline treatment. */
 export function readMaterial(
-  target: Target,
+  target: ObjectTarget,
   availablePixels: number,
-  impact?: { x: number; y: number },
+  impact: { x: number; y: number },
 ): MaterialPaint {
   const element = target.element;
   const style = getComputedStyle(element);
@@ -150,18 +150,8 @@ export function readMaterial(
       const range = document.createRange();
       range.selectNodeContents(node);
       const rects = range.getClientRects();
-      if (rects.length !== 1) return { ...paint, fallback: 'appearance' };
+      if (rects.length !== 1 || !rects[0]) return { ...paint, fallback: 'appearance' };
       labels.push({ text: node.textContent, rect: rects[0], style: css });
-    }
-    if (
-      !['none', 'solid'].includes(style.borderTopStyle) ||
-      ['Right', 'Bottom', 'Left'].some(
-        (side) =>
-          style.getPropertyValue(`border-${side.toLowerCase()}-color`) !== style.borderTopColor ||
-          style.getPropertyValue(`border-${side.toLowerCase()}-width`) !== style.borderTopWidth,
-      )
-    ) {
-      return { ...paint, fallback: 'appearance' };
     }
     ctx.fillStyle = style.backgroundColor;
     ctx.beginPath();
@@ -191,7 +181,7 @@ export function readMaterial(
       Math.max(0, paint.radius - thickness / 2),
     );
     ctx.stroke();
-    if (target.material === 'panel' && impact) {
+    if (target.material === 'panel') {
       const horizontal = impact.y < 6 || impact.y > height - 6;
       const length = Math.min(30, (horizontal ? width : height) - paint.radius * 2 - 4);
       if (length > 6) {

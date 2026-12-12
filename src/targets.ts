@@ -1,38 +1,53 @@
 import type { Personality } from './types';
 import { materialGeometry, materialExtent } from './paint-geometry';
 
-export type Material = 'text' | 'image' | 'panel' | 'rule';
-/** Live anchors, never cloned page HTML. Object appearance is read only at impact. */
-export interface Target {
-  range: Range;
+// Only text owns a range. Images, panels and rules are anchored to the element itself.
+interface Anchor {
   element: HTMLElement;
-  node: Text | HTMLElement;
-  material?: Material;
-  signature?: string;
-  text: string;
   rect: DOMRect;
-  font: string;
-  letterSpacing: string;
   color: string;
 }
-const excluded =
-  'input,textarea,select,option,button,form,fieldset,label,iframe,canvas,video,audio,script,style,noscript,svg,math,dialog,[popover],[contenteditable]:not([contenteditable="false"]),[role="textbox"],[role="button"],[role="dialog"],[role="combobox"],[role="menu"],[aria-hidden="true"],[aria-live],[hidden],[inert],[data-cr4wler-ignore]';
+export interface TextTarget extends Anchor {
+  material: 'text';
+  node: Text;
+  range: Range;
+  text: string;
+  font: string;
+  letterSpacing: string;
+}
+export interface ObjectTarget extends Anchor {
+  material: 'image' | 'panel' | 'rule';
+  node: HTMLElement;
+  signature: string;
+}
+export type Target = TextTarget | ObjectTarget;
+
 const sensitive =
   /(?:password|payment|checkout|credit.?card|billing|signin|sign-in|log-in|login|auth|captcha|account|private|secret|token)/i;
 export function eligible(element: HTMLElement): boolean {
-  if (element.closest(excluded) || element.getRootNode() !== document) return false;
-  for (let ancestor: HTMLElement | null = element; ancestor; ancestor = ancestor.parentElement) {
-    if (
-      sensitive.test(
-        `${ancestor.id} ${ancestor.className} ${ancestor.getAttribute('autocomplete') ?? ''}`,
-      )
-    )
-      return false;
-  }
-  return true;
+  return !element.closest('button') && materialEligible(element);
 }
-const materialExcluded =
-  'input,textarea,select,option,form,fieldset,label,iframe,canvas,video,audio,script,style,noscript,svg,math,dialog,[popover],[contenteditable]:not([contenteditable="false"]),[role="textbox"],[role="button"],[role="dialog"],[role="combobox"],[role="menu"],[aria-hidden="true"],[aria-live],[hidden],[inert],[data-cr4wler-ignore]';
+// A foot may stand on controls that are never eligible for a bite.
+export const ignoredSurfaces =
+  'form,input,textarea,select,iframe,canvas,video,audio,svg,dialog,[popover],[contenteditable]:not([contenteditable="false"]),[aria-hidden="true"],[hidden],[inert],[data-cr4wler-ignore]';
+// Live regions can announce changes even without an explicit aria-live attribute.
+const materialExcluded = [
+  ignoredSurfaces,
+  'option,fieldset,label,output,script,style,noscript,math,[aria-live]',
+  ...[
+    'textbox',
+    'button',
+    'dialog',
+    'alertdialog',
+    'combobox',
+    'menu',
+    'alert',
+    'status',
+    'log',
+    'marquee',
+    'timer',
+  ].map((role) => `[role~="${role}" i]`),
+].join(',');
 /** Plain type=button outside forms is visual material; submitters/editors stay protected. */
 export function materialEligible(element: HTMLElement): boolean {
   if (element.closest(materialExcluded) || element.getRootNode() !== document) return false;
@@ -83,14 +98,24 @@ function plainPanel(element: HTMLElement): boolean {
   }
   return !(element instanceof HTMLButtonElement && sensitive.test(label.replace(/\s+/g, '-')));
 }
+export function sameTarget(a: Target, b: Target): boolean {
+  if (a.node !== b.node || a.element !== b.element || a.material !== b.material) return false;
+  if (a.material === 'text' && b.material === 'text')
+    return (
+      a.range.startOffset === b.range.startOffset &&
+      a.range.endOffset === b.range.endOffset &&
+      a.text === b.text
+    );
+  return valid(a);
+}
 export function targetRect(target: Target): DOMRect {
-  return target.material && target.material !== 'text'
+  return target.material !== 'text'
     ? target.element.getBoundingClientRect()
     : target.range.getBoundingClientRect();
 }
 /** No layout reads: safe to use when a SPA edits or recycles an anchor. */
 export function valid(target: Target): boolean {
-  if (target.material && target.material !== 'text') {
+  if (target.material !== 'text') {
     return (
       target.element.isConnected &&
       target.node === target.element &&
@@ -108,28 +133,42 @@ export function valid(target: Target): boolean {
     target.range.toString() === target.text
   );
 }
-export function fresh(target: Target): boolean {
-  if (!valid(target)) return false;
-  if (target.material && target.material !== 'text' && !materialGeometry(target.element))
-    return false;
-  const r = targetRect(target);
-  target.rect = r;
+export function inViewport({ rect: r, material }: Target): boolean {
   return (
-    (!target.material ||
-      target.material === 'text' ||
-      materialExtent(r, target.material === 'rule')) &&
-    r.width > 12 &&
-    r.height > (target.material === 'rule' ? 0 : 5) &&
+    r.width > (material === 'text' ? 0 : 12) &&
+    r.height > (material === 'rule' ? 0 : 5) &&
     r.top >= 6 &&
     r.bottom <= innerHeight - 6 &&
     r.left >= 0 &&
     r.right <= innerWidth
   );
 }
+/** An ancestor can be transparent even when the text itself has opacity 1. */
+export function visibleTextStyle(element: HTMLElement) {
+  const style = getComputedStyle(element);
+  if (style.visibility !== 'visible' || /^rgba\(.*, 0\)$| \/ 0\)$/.test(style.color)) return null;
+  // display:contents has no box of its own. Check opacity on the containing box.
+  let boxStyle = style;
+  while (boxStyle.display === 'contents' && element.parentElement) {
+    element = element.parentElement;
+    boxStyle = getComputedStyle(element);
+  }
+  return element.checkVisibility({ checkOpacity: true }) ? style : null;
+}
+export function fresh(target: Target): boolean {
+  if (!valid(target)) return false;
+  target.rect = targetRect(target);
+  return (
+    inViewport(target) &&
+    (target.material === 'text'
+      ? !!visibleTextStyle(target.element)
+      : materialGeometry(target.element) && materialExtent(target.rect, target.material === 'rule'))
+  );
+}
 
 /** One small object, with conservative fallback for complex page surfaces. */
 function targetFromElement(element: HTMLElement, hover = false): Target | null {
-  const material: Material | null =
+  const material: ObjectTarget['material'] | null =
     element instanceof HTMLImageElement
       ? 'image'
       : element.matches('hr,[role="separator"]')
@@ -151,52 +190,69 @@ function targetFromElement(element: HTMLElement, hover = false): Target | null {
   )
     return null;
   const style = getComputedStyle(element);
-  if (style.display === 'none' || style.visibility !== 'visible' || style.opacity === '0')
-    return null;
   if (!materialGeometry(element, (node) => (node === element ? style : getComputedStyle(node))))
     return null;
   const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
   if (hit && !element.contains(hit)) return null;
-  const range = document.createRange();
-  range.selectNode(element);
   return {
-    range,
     element,
     node: element,
     material,
     signature: signature(element),
-    text: '',
     rect,
-    font: style.font,
-    letterSpacing: style.letterSpacing,
     color: style.color,
   };
 }
 
-/** Only the chosen text is shortened/measured, keeping Feral's destruction local. */
-export function focusText(target: Target, personality: Personality, x: number): Target {
-  if (target.material && target.material !== 'text') return target;
-  const chars = Array.from(target.text);
-  const budget = personality === 'curious' ? 16 : personality === 'feral' ? 30 : 20;
-  if (chars.length <= budget) return target;
-  const center = Math.round(
-    clampFraction((x - target.rect.left) / target.rect.width) * chars.length,
-  );
-  const start = Math.max(0, Math.min(chars.length - budget, center - Math.floor(budget / 2)));
-  const range = document.createRange();
-  const offset = target.range.startOffset + chars.slice(0, start).join('').length;
-  const text = chars.slice(start, start + budget).join('');
-  range.setStart(target.node, offset);
-  range.setEnd(target.node, offset + text.length);
-  return { ...target, range, text, rect: range.getBoundingClientRect() };
+const biteSize: Record<Personality, number> = { curious: 16, dreamy: 20, feral: 30 };
+const words = new Intl.Segmenter(undefined, { granularity: 'word' });
+const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+export function letters(text: string) {
+  return Array.from(graphemes.segment(text), (part) => part.segment);
 }
-const clampFraction = (n: number) => Math.max(0, Math.min(1, n));
+
+// Grow around the chosen character, stopping at either end of the word or
+// phrase. Work is bounded by the bite size even for a paragraph-long token.
+function biteRange(node: Text, from: number, to: number, at: number, budget: number): Range {
+  const range = new Range();
+  if (to - from > budget) {
+    const units = graphemes.segment(node.data);
+    let start = units.containing(at)?.index ?? at,
+      end = start;
+    for (let n = 0; n < budget && (start > from || end < to); n++) {
+      if (start > from && (n % 2 === 1 || end === to))
+        start = units.containing(start - 1)?.index ?? from;
+      else end += units.containing(end)?.segment.length ?? 1;
+    }
+    from = start;
+    to = end;
+  }
+  range.setStart(node, from);
+  range.setEnd(node, to);
+  return range;
+}
+
+/** Only an automatic hunt may trim a phrase from the spider's side. */
+export function focusText(target: Target, personality: Personality, x: number): Target {
+  if (target.material !== 'text' || target.text.length <= biteSize[personality]) return target;
+  const fraction = Math.max(0, Math.min(1, (x - target.rect.left) / target.rect.width));
+  const { startOffset, endOffset } = target.range;
+  const range = biteRange(
+    target.node,
+    startOffset,
+    endOffset,
+    startOffset + Math.round(fraction * target.text.length),
+    biteSize[personality],
+  );
+  return { ...target, range, text: range.toString(), rect: range.getBoundingClientRect() };
+}
 
 interface Cursor {
   next: Node | null;
   offset: number;
 }
 const cursors = new WeakMap<AbortSignal, Cursor>();
+export const MAX_TEXT = 12000;
 const MAX_NODES = 1800;
 const MAX_RANGES = 80;
 /** A manual walker bounds rejected nodes as well as accepted ones. TreeWalker.nextNode
@@ -210,22 +266,22 @@ function nextAfter(node: Node, root: Node, descend: boolean): Node | null {
   }
   return null;
 }
-/** Build one bounded, visible source-line range without changing the page. */
-function targetFromText(text: Text, offsetHint: number, hover = false): Target | null {
-  const element = text.parentElement;
-  if (!element || !eligible(element)) return null;
-  // Cap the text read too; giant source/code nodes are not a useful target.
-  if (text.length < 4 || text.length > 12000) return null;
+function targetFromText(text: Text, offsetHint: number): TextTarget | null {
+  if (text.length < 4 || text.length > MAX_TEXT) return null;
   const raw = text.data;
   let offset = Math.min(offsetHint, Math.max(0, raw.length - 4));
-  while (offset > 0 && !/\s/.test(raw[offset - 1]) && offsetHint - offset < 32) offset--;
-  while (offset < raw.length && /\s/.test(raw[offset])) offset++;
-  let end = Math.min(raw.length, offset + 64);
+  while (offset > 0 && !/\s/.test(raw.charAt(offset - 1)) && offsetHint - offset < 32) offset--;
+  while (offset < raw.length && /\s/.test(raw.charAt(offset))) offset++;
+  // DOM offsets count UTF-16 units. Never cut through a joined glyph.
+  const boundaries = graphemes.segment(raw);
+  const boundary = (i: number) => boundaries.containing(i)?.index ?? raw.length;
+  offset = boundary(offset);
+  let end = boundary(offset + 64);
   if (end < raw.length) {
     const space = raw.lastIndexOf(' ', end);
     if (space > offset + 12) end = space;
   }
-  while (end > offset && /\s/.test(raw[end - 1])) end--;
+  while (end > offset && /\s/.test(raw.charAt(end - 1))) end--;
   if (end - offset < 4) return null;
   const range = document.createRange();
   range.setStart(text, offset);
@@ -233,15 +289,21 @@ function targetFromText(text: Text, offsetHint: number, hover = false): Target |
   let rects = range.getClientRects();
   // Long paragraphs often wrap: shorten the candidate until one source line fits.
   while (rects.length > 1 && end - offset > 9) {
-    end = offset + Math.max(4, Math.floor((end - offset) * 0.68));
+    end = boundary(offset + Math.floor((end - offset) * 0.68));
+    if (end === offset) return null;
     range.setEnd(text, end);
     rects = range.getClientRects();
   }
-  if (rects.length !== 1) return null;
-  const rect = rects[0];
+  if (rects.length !== 1 || !rects[0]) return null;
+  return textTarget(text, range, rects[0]);
+}
+
+function textTarget(text: Text, range: Range, rect: DOMRect, hover = false): TextTarget | null {
+  const element = text.parentElement;
+  if (!element || !eligible(element)) return null;
   if (
-    rect.width < 22 ||
-    rect.width > innerWidth * 0.75 ||
+    rect.width < (hover ? 1 : 22) ||
+    rect.width > innerWidth * (hover ? 1 : 0.75) ||
     rect.height < 5 ||
     rect.top < (hover ? 6 : 45) ||
     rect.bottom > innerHeight - (hover ? 6 : 95) ||
@@ -250,18 +312,13 @@ function targetFromText(text: Text, offsetHint: number, hover = false): Target |
     rect.height > 110
   )
     return null;
-  const style = getComputedStyle(element);
-  if (
-    style.visibility !== 'visible' ||
-    style.opacity === '0' ||
-    style.display === 'none' ||
-    style.color === 'rgba(0, 0, 0, 0)'
-  )
-    return null;
+  const style = visibleTextStyle(element);
+  if (!style) return null;
   // Fully clipped or covered text cannot become an apparent detached floating word.
   const center = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
   if (center && !element.contains(center) && !center.contains(element)) return null;
   return {
+    material: 'text',
     range,
     element,
     node: text,
@@ -273,78 +330,69 @@ function targetFromText(text: Text, offsetHint: number, hover = false): Target |
   };
 }
 
-const identities = new WeakMap<HTMLElement, number>();
-let nextIdentity = 1;
-/** Opaque, session-local element identity: never page text, ids or classes. */
-export function targetIdentity(target: Target): string {
-  let id = identities.get(target.element);
-  if (!id) {
-    id = nextIdentity++;
-    identities.set(target.element, id);
+// The caret sits between two characters. In mixed writing directions it can
+// instead land at the far end of the run. Only accept ink under the pointer.
+function characterAt(node: Text, offset: number, x: number, y: number) {
+  const range = new Range();
+  function covers(start: number, end: number) {
+    range.setStart(node, start);
+    range.setEnd(node, end);
+    for (const r of range.getClientRects())
+      if (x >= r.left && x < r.right && y >= r.top && y < r.bottom) return true;
+    return false;
   }
-  return `t${id}`;
+  if (offset < node.length && covers(offset, offset + 1)) return offset;
+  if (offset > 0 && covers(offset - 1, offset)) return offset - 1;
+  if (!covers(0, node.length)) return -1;
+  // At most 14 splits under the text-node length limit.
+  let low = 0,
+    high = node.length;
+  while (high - low > 1) {
+    const mid = (low + high) >>> 1;
+    if (covers(low, mid)) high = mid;
+    else low = mid;
+  }
+  return low;
 }
 
-/** Pointer work stays local: at most 100 nodes / 12 measured text ranges.
- * An excluded hit is a hard boundary; never climb out of a form or editor. */
+function wordAt(node: Text, offset: number, x: number, y: number, personality: Personality) {
+  if (node.length > MAX_TEXT) return null;
+  const i = characterAt(node, offset, x, y);
+  if (i < 0) return null;
+  const part = words.segment(node.data).containing(i);
+  if (!part?.segment.trim()) return null;
+  const end = part.index + part.segment.length;
+  let range = biteRange(node, part.index, end, i, biteSize[personality]);
+  let rects = range.getClientRects();
+  // A wrapped word has no single rectangular footprint. Take just the pointed glyph.
+  if (rects.length > 1) {
+    range = biteRange(node, part.index, end, i, 1);
+    rects = range.getClientRects();
+  }
+  const r = rects[0];
+  return r && rects.length === 1 && x >= r.left && x < r.right && y >= r.top && y < r.bottom
+    ? textTarget(node, range, r, true)
+    : null;
+}
+
 export function targetAtPoint(
   x: number,
   y: number,
-  available: (target: Target) => boolean,
+  personality: Personality = 'curious',
 ): Target | null {
   const hit = document.elementFromPoint(x, y);
   if (!(hit instanceof HTMLElement) || !materialEligible(hit)) return null;
   const object = hit.closest<HTMLElement>(
     'img,hr,[role="separator"],button,article,.card,[role="article"]',
   );
-  // Text inside cards remains text. Empty space/edges and buttons select the object.
-  const caretHit = document.caretRangeFromPoint?.(x, y);
-  const caretRect = caretHit?.getBoundingClientRect();
-  if (
-    object &&
-    (object.matches('img,hr,[role="separator"],button') ||
-      !caretRect ||
-      Math.abs(caretRect.x - x) > 12 ||
-      y < caretRect.top ||
-      y > caretRect.bottom)
-  ) {
-    const target = targetFromElement(object, true);
-    if (target && available(target)) return target;
+  if (object?.matches('img,hr,[role="separator"],button')) return targetFromElement(object, true);
+  const caret = document.caretRangeFromPoint(x, y);
+  if (caret?.startContainer instanceof Text && hit.contains(caret.startContainer)) {
+    const target = wordAt(caret.startContainer, caret.startOffset, x, y, personality);
+    if (target) return target;
   }
-  if (!eligible(hit)) return null;
-  const root = hit;
-  if (root === document.body || root === document.documentElement) return null;
-  const caret = document.caretRangeFromPoint?.(x, y);
-  const caretNode = caret?.startContainer;
-  let best: Target | null = null;
-  let bestDistance = Infinity;
-  let ranges = 0;
-  const offer = (node: Text, offset: number) => {
-    if (++ranges > 12) return;
-    const target = targetFromText(node, offset, true);
-    if (!target || !available(target)) return;
-    const r = target.rect;
-    const distance = Math.hypot(
-      Math.max(r.left - x, 0, x - r.right),
-      Math.max(r.top - y, 0, y - r.bottom),
-    );
-    if (distance === 0 && distance < bestDistance) {
-      best = target;
-      bestDistance = distance;
-    }
-  };
-  if (caretNode?.nodeType === Node.TEXT_NODE && root.contains(caretNode))
-    offer(caretNode as Text, caret!.startOffset);
-  if (bestDistance === 0) return best;
-  let node: Node | null = root;
-  for (let seen = 0; node && seen < 100 && ranges < 12; seen++) {
-    const current: Node = node;
-    const allowed = current.nodeType !== Node.ELEMENT_NODE || eligible(current as HTMLElement);
-    node = nextAfter(current, root, allowed);
-    if (allowed && current.nodeType === Node.TEXT_NODE && current !== caretNode)
-      offer(current as Text, 0);
-  }
-  return best;
+  // Empty space on a simple card belongs to the card. Never climb out of a protected hit.
+  return object ? targetFromElement(object, true) : null;
 }
 
 /** Viewport seeds find deep-page text immediately; the session cursor also explores
@@ -361,7 +409,6 @@ export function scanTargets(signal: AbortSignal): Promise<Target[]> {
     if (!cursor) {
       cursor = { next: body.firstChild, offset: 0 };
       cursors.set(signal, cursor);
-      signal.addEventListener('abort', () => cursors.delete(signal), { once: true });
     }
     let timer = 0;
     const finish = (targets: Target[]) => {
@@ -372,55 +419,41 @@ export function scanTargets(signal: AbortSignal): Promise<Target[]> {
     const cancel = () => finish([]);
     signal.addEventListener('abort', cancel, { once: true });
     if (!cursor.next?.isConnected || !body.contains(cursor.next)) cursor.next = body.firstChild;
-    const roots: Node[] = [];
-    const seedOffsets = new Map<Text, number>();
-    const found = new Set<Node>();
+    const seeds = new Map<Node, number>();
     // Hit testing is bounded independently of document size, including nested scrollers.
     for (let row = 0; row < 5; row++) {
       for (let col = 0; col < 6; col++) {
         const x = (innerWidth * (col + 0.5)) / 6;
         const y = 72 + (Math.max(1, innerHeight - 190) * (row + 0.5)) / 5;
-        const hit = document.elementFromPoint(x, y) as HTMLElement | null;
-        if (!hit || hit === body || hit === document.documentElement || !materialEligible(hit))
+        const hit = document.elementFromPoint(x, y);
+        if (
+          !(hit instanceof HTMLElement) ||
+          hit === body ||
+          hit === document.documentElement ||
+          !materialEligible(hit)
+        )
           continue;
-        const caret = document.caretRangeFromPoint?.(x, y);
-        if (caret?.startContainer.nodeType === Node.TEXT_NODE) {
-          const node = caret.startContainer as Text;
-          if (node.parentElement && eligible(node.parentElement) && !found.has(node)) {
-            seedOffsets.set(node, caret.startOffset);
-            roots.push(node);
-            found.add(node);
-          }
-        }
+        const caret = document.caretRangeFromPoint(x, y);
+        const text = caret?.startContainer;
+        if (
+          caret &&
+          text instanceof Text &&
+          text.parentElement &&
+          eligible(text.parentElement) &&
+          !seeds.has(text)
+        )
+          seeds.set(text, caret.startOffset);
         const root = hit.closest('p,h1,h2,h3,h4,h5,h6,a,li,dt,dd,blockquote,figcaption') ?? hit;
-        if (!found.has(root)) {
-          roots.push(root);
-          found.add(root);
-        }
+        seeds.set(root, 0);
       }
     }
-    const used = new Map<Node, Set<number>>();
-    let rootIndex = 0;
-    let root = roots[0] ?? null;
-    let node: Node | null = root;
+    // A visible word may appear as a seed, a child of a seed and in the
+    // document walk. Its source and offset are the same in all three passes.
+    const checked = new Set<Node>();
+    const roots = seeds.keys();
+    let root: Node = roots.next().value ?? body;
+    let node: Node | null = root === body ? cursor.next : root;
     let seen = 0;
-    let seeded = 0;
-    let walkingBody = !root;
-    if (walkingBody) {
-      root = body;
-      node = cursor.next;
-    }
-    const offer = (text: Text, offsetHint: number) => {
-      const target = targetFromText(text, offsetHint);
-      if (!target || used.get(text)?.has(target.range.startOffset)) return;
-      let offsets = used.get(text);
-      if (!offsets) {
-        offsets = new Set();
-        used.set(text, offsets);
-      }
-      offsets.add(target.range.startOffset);
-      result.push(target);
-    };
     const slice = () => {
       if (signal.aborted) {
         finish([]);
@@ -428,15 +461,9 @@ export function scanTargets(signal: AbortSignal): Promise<Target[]> {
       }
       const start = performance.now();
       while (seen < MAX_NODES && result.length < MAX_RANGES) {
-        if (!walkingBody && (!node || seeded >= 900)) {
-          if (++rootIndex < roots.length && seeded < 900) {
-            root = roots[rootIndex];
-            node = root;
-          } else {
-            walkingBody = true;
-            root = body;
-            node = cursor.next;
-          }
+        if (root !== body && (!node || seen >= MAX_NODES / 2)) {
+          root = seen < MAX_NODES / 2 ? (roots.next().value ?? body) : body;
+          node = root === body ? cursor.next : root;
         }
         if (!node) {
           cursor.next = body.firstChild;
@@ -446,26 +473,27 @@ export function scanTargets(signal: AbortSignal): Promise<Target[]> {
         }
         const current: Node = node;
         seen++;
-        if (!walkingBody) seeded++;
         const allowed =
-          current.nodeType !== Node.ELEMENT_NODE || materialEligible(current as HTMLElement);
-        node = nextAfter(current, root!, allowed);
-        if (walkingBody) cursor.next = node;
-        if (allowed && current.nodeType === Node.TEXT_NODE) {
-          offer(current as Text, seedOffsets.get(current as Text) ?? cursor.offset);
-        } else if (allowed && current instanceof HTMLElement) {
-          const target = targetFromElement(current);
-          if (target && !used.has(current)) {
-            used.set(current, new Set());
-            result.push(target);
-          }
+          !(current instanceof Element) ||
+          (current instanceof HTMLElement && materialEligible(current));
+        node = nextAfter(current, root, allowed);
+        if (root === body) cursor.next = node;
+        if (allowed && !checked.has(current)) {
+          checked.add(current);
+          const target =
+            current instanceof Text
+              ? targetFromText(current, seeds.get(current) ?? cursor.offset)
+              : current instanceof HTMLElement
+                ? targetFromElement(current)
+                : null;
+          if (target) result.push(target);
         }
         if (performance.now() - start >= 2) {
           timer = window.setTimeout(slice, 16);
           return;
         }
       }
-      if (walkingBody && !cursor.next) cursor.next = body.firstChild;
+      if (root === body && !cursor.next) cursor.next = body.firstChild;
       finish(result);
     };
     // Even the first document walk runs outside the pointer/scroll event handler.

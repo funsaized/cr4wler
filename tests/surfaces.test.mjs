@@ -35,7 +35,7 @@ async function fixture() {
     globalThis.revision = 0;
     globalThis.tick = 0;
     globalThis.surfacesAt = (p, dest = p, feet = []) =>
-      map.update((tick += 0.25), ++revision, p, dest, feet, []);
+      map.update((tick += 0.25), ++revision, { position: p, feet, surfaceContacts: [] }, dest);
   });
   return page;
 }
@@ -68,7 +68,12 @@ test('local surfaces include text, card, image and button edges without touching
     const cache = await page.evaluate(() => {
       const reads = map.diagnostics.reads;
       for (let i = 0; i < 100; i++)
-        map.update(tick, revision, { x: 700, y: 300 }, { x: 700, y: 300 }, [], []);
+        map.update(
+          tick,
+          revision,
+          { position: { x: 700, y: 300 }, feet: [], surfaceContacts: [] },
+          { x: 700, y: 300 },
+        );
       return map.diagnostics.reads - reads;
     });
     assert.equal(cache, 0, 'repeated frames consume cached geometry');
@@ -109,9 +114,9 @@ test('unsupported clip paths, masks and curved clipping fall back without invisi
         spider.resize(1200, 850);
         const dest = { x: 470, y: 320 };
         const opts = { personality: 'curious', reducedMotion: false, intensity: 0.6, surfaces };
-        spider.update(0, 0, dest, { ...opts, reducedMotion: true });
+        spider.update(0, dest, { ...opts, reducedMotion: true });
         spider.age = 2;
-        for (let f = 0; f < 120; f++) spider.update(1 / 60, f / 60, dest, opts);
+        for (let f = 0; f < 120; f++) spider.update(1 / 60, dest, opts);
         spider.render();
         return { shape, surfaces, rig: spider.diagnostics };
       });
@@ -202,9 +207,9 @@ test('dense supports share ancestor safety reads without keeping stale paint or 
       document.body.innerHTML = `<div id="shared" style="position:absolute;left:200px;top:180px;width:650px;height:500px;overflow:auto">${Array.from({ length: 32 }, (_, i) => `<p style="margin:0;height:26px">Visible shared support number ${i} keeps every careful foot safe.</p>`).join('')}</div>`;
       map.clear();
       const shared = document.querySelector('#shared');
-      for (const p of shared.children) map.add(p.firstChild, p, 'text');
+      for (const p of shared.children) map.add(p, p.firstChild);
       const body = { x: 500, y: 350 };
-      for (let i = 0; i < 5; i++) map.measure(body, [], []);
+      for (let i = 0; i < 5; i++) map.measure(body, []);
       let sharedSafetyReads = 0;
       const getStyle = getComputedStyle;
       globalThis.getComputedStyle = (element, ...args) => {
@@ -217,19 +222,19 @@ test('dense supports share ancestor safety reads without keeping stale paint or 
           },
         });
       };
-      map.measure(body, [], []);
+      map.measure(body, []);
       const before = map.segments;
       globalThis.getComputedStyle = getStyle;
       shared.scrollTop = 52;
-      map.measure(body, [], []);
+      map.measure(body, []);
       const scrolled = map.segments;
       const moved = before.find((s) => scrolled.some((next) => next.id === s.id));
       const delta = scrolled.find((s) => s.id === moved?.id)?.a.y - moved?.a.y;
       shared.style.clipPath = 'inset(0 20%)';
-      map.measure(body, [], []);
+      map.measure(body, []);
       const clipped = map.segments;
       shared.style.clipPath = 'none';
-      map.measure(body, [], []);
+      map.measure(body, []);
       const returned = map.segments;
       return {
         sharedSafetyReads,
@@ -261,7 +266,7 @@ for (const personality of ['curious', 'dreamy', 'feral']) {
         spider.resize(1200, 850);
         const start = { x: 500, y: 280 };
         const opts = { personality, intensity: 0.6, reducedMotion: false };
-        spider.update(0, 0, start, { ...opts, reducedMotion: true });
+        spider.update(0, start, { ...opts, reducedMotion: true });
         spider.age = 2;
         spider.hopCooldown = Infinity;
         let time = 0,
@@ -271,10 +276,9 @@ for (const personality of ['curious', 'dreamy', 'feral']) {
           minSupport = 8;
         const advance = (dest, frames, segments) => {
           for (let f = 0; f < frames; f++) {
-            const surfaces =
-              segments ??
-              map.update(time, revision, spider.position, dest, spider.feet, spider.contactIds);
-            spider.update(1 / 60, (time += 1 / 60), dest, { ...opts, surfaces });
+            const surfaces = segments ?? map.update(time, revision, spider, dest);
+            time += 1 / 60;
+            spider.update(1 / 60, dest, { ...opts, surfaces });
             spider.render();
             const d = spider.diagnostics;
             if (
@@ -352,21 +356,15 @@ test('fixed planted contacts ignore document delta; moving surfaces follow and i
       spider.resize(1200, 850);
       const body = { x: 500, y: 280 };
       const opts = { personality: 'curious', intensity: 0.6, reducedMotion: false };
-      spider.update(0, 0, body, { ...opts, reducedMotion: true });
+      spider.update(0, body, { ...opts, reducedMotion: true });
       spider.age = 2;
       // DOM-measured geometry, with a viewport-fixed card surrounding the rig.
       document.querySelector('article').style.position = 'fixed';
       let time = 0;
       const step = (dt, delta = { x: 0, y: 0 }) => {
-        const surfaces = map.update(
-          time,
-          ++revision,
-          spider.position,
-          body,
-          spider.feet,
-          spider.contactIds,
-        );
-        spider.update(dt, (time += dt), body, { ...opts, surfaces, surfaceDelta: delta });
+        const surfaces = map.update(time, ++revision, spider, body);
+        time += dt;
+        spider.update(dt, body, { ...opts, surfaces, surfaceDelta: delta });
         spider.render();
       };
       for (let i = 0; i < 180; i++) step(1 / 60);
@@ -440,15 +438,14 @@ for (const personality of ['curious', 'dreamy', 'feral'])
           surfaces: segments,
         };
         const start = { x: 490, y: 280 };
-        spider.update(0, 0, start, { ...opts, reducedMotion: true });
+        spider.update(0, start, { ...opts, reducedMotion: true });
         spider.age = 2;
-        let time = 0,
-          hops = 0,
+        let hops = 0,
           maxHop = 0,
           previousRecovery = false;
         for (let i = 0; i < 660; i++) {
           const target = i < 180 ? start : { x: 760, y: 280 };
-          spider.update(1 / 60, (time += 1 / 60), target, opts);
+          spider.update(1 / 60, target, opts);
           spider.render();
           if (spider.recovering && !previousRecovery) {
             hops++;
@@ -511,20 +508,14 @@ test('Feral gap hops touch down on measured narrow, offset and partly clipped de
         spider.resize(1200, 850);
         const start = { x: 500, y: 365 };
         const opts = { personality: 'feral', intensity: 0.6, reducedMotion: false, surfaces };
-        spider.update(0, 0, start, { ...opts, reducedMotion: true });
+        spider.update(0, start, { ...opts, reducedMotion: true });
         spider.age = 2;
-        let time = 0,
-          previous = false,
+        let previous = false,
           touchdown = null,
           hop = null,
           removedDuringFlight = false;
         for (let f = 0; f < 600; f++) {
-          spider.update(
-            1 / 60,
-            (time += 1 / 60),
-            f < 180 ? start : { x: 800, y: 365 + offset },
-            opts,
-          );
+          spider.update(1 / 60, f < 180 ? start : { x: 800, y: 365 + offset }, opts);
           spider.render();
           if (spider.recovering && !previous)
             hop = { from: { ...spider.recovery.from }, to: { ...spider.recovery.to } };
@@ -610,20 +601,12 @@ for (const cpuRate of [1, 50])
         spider.resize(1200, 850);
         const body = { x: 900, y: 280 };
         const opts = { personality: 'curious', intensity: 0.6, reducedMotion: false };
-        spider.update(0, 0, body, { ...opts, reducedMotion: true });
+        spider.update(0, body, { ...opts, reducedMotion: true });
         spider.age = 2;
         const kinds = new Set();
         for (let f = 0; f < (cpuRate === 1 ? 240 : 480); f++) {
-          const surfaces = map.update(
-            f / 60,
-            revision,
-            spider.position,
-            body,
-            spider.feet,
-            spider.contactIds,
-            spider.surfaceContacts,
-          );
-          spider.update(1 / 60, f / 60, body, { ...opts, surfaces });
+          const surfaces = map.update(f / 60, revision, spider, body);
+          spider.update(1 / 60, body, { ...opts, surfaces });
           spider.render();
           for (const leg of spider.diagnostics.legs) if (leg.contact) kinds.add(leg.contact.kind);
         }
@@ -709,19 +692,16 @@ test('a small occluder at an exact planted fraction releases the contact within 
       spider.resize(1200, 850);
       const body = { x: 500, y: 280 },
         opts = { personality: 'curious', intensity: 0.6, reducedMotion: false };
-      spider.update(0, 0, body, { ...opts, reducedMotion: true });
+      spider.update(0, body, { ...opts, reducedMotion: true });
       spider.age = 2;
       for (let f = 0; f < 180; f++) {
         const surfaces = map.update(
           f / 60,
           revision,
+          { position: body, feet: spider.feet, surfaceContacts: spider.surfaceContacts },
           body,
-          body,
-          spider.feet,
-          spider.contactIds,
-          spider.surfaceContacts,
         );
-        spider.update(1 / 60, f / 60, body, { ...opts, surfaces });
+        spider.update(1 / 60, body, { ...opts, surfaces });
         spider.render();
       }
       const index = spider.legs.findIndex((l) => l.contact);
@@ -735,13 +715,10 @@ test('a small occluder at an exact planted fraction releases the contact within 
       const surfaces = map.update(
         3,
         ++revision,
+        { position: body, feet: spider.feet, surfaceContacts: spider.surfaceContacts },
         body,
-        body,
-        spider.feet,
-        spider.contactIds,
-        spider.surfaceContacts,
       );
-      spider.update(1 / 60, 3, body, { ...opts, surfaces });
+      spider.update(1 / 60, body, { ...opts, surfaces });
       spider.render();
       return {
         released: !spider.legs[index].contact,

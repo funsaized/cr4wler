@@ -1,143 +1,131 @@
 import { copy, spiderTypes } from './vocabulary';
-import { intensityLabel, statusLabel, paintCopy, paintSummon } from './messaging';
+import { intensityLabel, statusLabel, paintCopy } from './messaging';
 import { Spider } from './spider';
-import { touchOnlyMedia, type Command, type Settings, type Status } from './types';
+import { settingsFrom, touchOnlyMedia, type Command, type Settings, type Status } from './types';
 import { loadPreferences, savePreferences, needsHint, rememberHint } from './preferences';
+
 paintCopy();
-const settings: Settings = loadPreferences();
-let targetId: number | undefined;
-let live = false;
-let revision = 0;
-let summoning = false,
-  popupCloseRequested = false;
-const summon = document.querySelector<HTMLButtonElement>('#summon')!,
+let settings = loadPreferences();
+const controls = document.querySelector('fieldset')!,
+  choices = document.querySelectorAll<HTMLButtonElement>('[data-personality]'),
+  summon = document.querySelector<HTMLButtonElement>('#summon')!,
   pause = document.querySelector<HTMLButtonElement>('#pause')!,
   restore = document.querySelector<HTMLButtonElement>('#restore')!,
   status = document.querySelector<HTMLElement>('#status')!,
   slider = document.querySelector<HTMLInputElement>('#intensity')!,
-  follow = document.querySelector<HTMLInputElement>('#follow-mouse')!;
+  follow = document.querySelector<HTMLInputElement>('#follow-mouse')!,
+  level = document.querySelector<HTMLOutputElement>('#level')!;
 const preview = new Spider(document.querySelector<HTMLCanvasElement>('#specimen-preview')!);
 preview.resize(318, 146, devicePixelRatio);
+const touchOnly = matchMedia(touchOnlyMedia);
+const tab = chrome.tabs
+  .query({ active: true, currentWindow: true })
+  .then(([current]) => current?.id)
+  .catch(() => undefined);
+let revision = 0;
+let commands: Promise<Status | void> = Promise.resolve();
+
 function paintSettings() {
   const type = spiderTypes[settings.personality];
-  document.querySelector('#specimen-type')!.textContent = type.name.toUpperCase();
+  document.querySelector('#specimen-type')!.textContent = type.name;
   document.querySelector('#type-description')!.textContent = type.description;
-  preview.update(0, 0, { x: 185, y: 72 }, { ...settings, reducedMotion: true });
+  preview.update(0, { x: 159, y: 73 }, { ...settings, reducedMotion: true });
   preview.render();
-  document
-    .querySelectorAll<HTMLButtonElement>('[data-personality]')
-    .forEach((b) =>
-      b.setAttribute('aria-pressed', String(b.dataset.personality === settings.personality)),
+  for (const button of choices)
+    button.setAttribute(
+      'aria-pressed',
+      String(button.dataset.personality === settings.personality),
     );
   slider.value = String(Math.round(settings.intensity * 100));
   follow.checked = settings.followMouse;
-  document.querySelector('#level')!.textContent = intensityLabel(settings.intensity);
+  level.value = intensityLabel(settings.intensity);
 }
-function paint(s: Status) {
-  // An inactive document has defaults, not the next-launch preferences.
-  if (s.active) {
-    settings.personality = s.personality;
-    settings.intensity = s.intensity;
-    settings.followMouse = s.followMouse;
-  }
-  live = s.active;
-  summon.disabled = s.active || summoning;
-  paintSummon(summon, s.active);
-  pause.disabled = restore.disabled = !s.active;
-  pause.textContent = s.paused ? copy.resume : copy.pause;
-  status.textContent = statusLabel(s, matchMedia(touchOnlyMedia).matches);
-  paintSettings();
-}
-function failed(message: string) {
-  live = false;
-  pause.disabled = restore.disabled = true;
-  summon.disabled = false;
-  paintSummon(summon, false);
+function showActions(message: string, state?: Status) {
+  const active = !!state?.active;
+  summon.hidden = active;
+  summon.disabled = active || state?.phase === 'occupied';
+  pause.textContent = state?.paused ? copy.resume : copy.pause;
+  pause.hidden = pause.disabled = restore.hidden = restore.disabled = !active;
   status.textContent = message;
 }
-let commands: Promise<Status | undefined> = Promise.resolve(undefined);
-function send(action: Command['action'], inject = false) {
+
+// Serialize actions on the tab that opened the popup. Only the latest reply
+// can update the form, including while the user is dragging the slider.
+function send(action: Command['action']) {
   const request = ++revision;
   const snapshot = { ...settings };
-  commands = commands.then(() => perform(action, inject, request, snapshot));
+  const command: Command =
+    action === 'summon'
+      ? { type: 'CR4WLER', action, settings: snapshot, firstUse: needsHint() }
+      : action === 'configure'
+        ? { type: 'CR4WLER', action, settings: snapshot }
+        : { type: 'CR4WLER', action };
+  commands = commands.then(async () => {
+    const tabId = await tab;
+    if (tabId === undefined) return showActions(copy.noTab);
+    let injecting = action === 'summon';
+    try {
+      if (injecting) {
+        await chrome.scripting.executeScript({ target: { tabId }, files: ['content.js'] });
+        injecting = false;
+      }
+      const s = await chrome.tabs.sendMessage<Command, Status>(tabId, command);
+      if (
+        typeof s?.active !== 'boolean' ||
+        (action === 'summon' && !s.active && s.phase !== 'occupied')
+      )
+        throw Error('Missing acknowledgement');
+      if (action === 'summon' && s.active) rememberHint();
+      if (request !== revision) return;
+      if (s.active) {
+        settings = settingsFrom(s);
+        paintSettings();
+      }
+      showActions(statusLabel(s, touchOnly.matches), s);
+      return s;
+    } catch {
+      // A tab without a visitor has no listener until the first explicit Summon.
+      if (request !== revision || action === 'status' || (action === 'configure' && !summon.hidden))
+        return;
+      return showActions(injecting ? copy.unavailable : copy.failed);
+    }
+  });
   return commands;
 }
-async function perform(
-  action: Command['action'],
-  inject: boolean,
-  request: number,
-  snapshot: Settings,
-) {
-  let injected = false;
-  try {
-    await tabReady;
-    if (targetId === undefined) throw Error('No tab');
-    if (inject) {
-      await chrome.scripting.executeScript({ target: { tabId: targetId }, files: ['content.js'] });
-      injected = true;
-    }
-    const s = (await chrome.tabs.sendMessage(targetId, {
-      type: 'CR4WLER',
-      action,
-      settings: snapshot,
-      ...(action === 'summon' ? { firstUse: needsHint() } : {}),
-    } satisfies Command)) as Status;
-    if (typeof s?.active !== 'boolean') throw Error('Missing status');
-    if (action === 'summon' && !s.active) throw Error('Launch was not acknowledged');
-    if (request === revision) paint(s);
-    if (action === 'summon' && s.active) rememberHint();
-    return s;
-  } catch {
-    if (request !== revision) return;
-    if (action === 'status' || (action === 'configure' && !live)) return;
-    failed(action === 'summon' && !injected ? copy.unavailable : copy.failed);
-  }
-}
-async function launch() {
-  if (summoning || popupCloseRequested) return;
-  summoning = true;
-  summon.disabled = true;
-  document
-    .querySelectorAll<HTMLButtonElement | HTMLInputElement>(
-      '[data-personality], #intensity, #follow-mouse',
-    )
-    .forEach((control) => {
-      control.disabled = true;
-    });
-  const result = await send('summon', true);
-  summoning = false;
-  document
-    .querySelectorAll<HTMLButtonElement | HTMLInputElement>(
-      '[data-personality], #intensity, #follow-mouse',
-    )
-    .forEach((control) => {
-      control.disabled = false;
-    });
-  if (result?.active && chrome.extension.getViews({ type: 'popup' }).includes(window)) {
-    popupCloseRequested = true;
+
+async function act(action: 'summon' | 'pause' | 'restore') {
+  if (controls.disabled) return;
+  controls.disabled = summon.disabled = pause.disabled = restore.disabled = true;
+  if (action === 'summon') status.textContent = 'Summoning…';
+  const reply = await send(action);
+  if (
+    action === 'summon' &&
+    reply?.active &&
+    chrome.extension.getViews({ type: 'popup' }).includes(window)
+  ) {
     window.close();
+    return;
   }
+  controls.disabled = false;
 }
 function changed() {
   savePreferences(settings);
   paintSettings();
   void send('configure');
 }
-summon.addEventListener('click', () => void launch());
-pause.addEventListener('click', () => void send('pause'));
-restore.addEventListener('click', () => void send('restore'));
-document.querySelectorAll<HTMLButtonElement>('[data-personality]').forEach((b) =>
-  b.addEventListener('click', () => {
-    settings.personality = b.dataset.personality as Settings['personality'];
+summon.addEventListener('click', () => void act('summon'));
+pause.addEventListener('click', () => void act('pause'));
+restore.addEventListener('click', () => void act('restore'));
+for (const button of choices)
+  button.addEventListener('click', () => {
+    settings.personality = button.dataset.personality as Settings['personality'];
     changed();
-  }),
-);
+  });
 slider.addEventListener('input', () => {
-  // A pending opening/command reply must not replace an uncommitted slider draft.
   revision++;
   settings.intensity = Number(slider.value) / 100;
+  level.value = intensityLabel(settings.intensity);
   savePreferences(settings);
-  paintSettings();
 });
 slider.addEventListener('change', changed);
 follow.addEventListener('change', () => {
@@ -145,13 +133,4 @@ follow.addEventListener('change', () => {
   changed();
 });
 paintSettings();
-const openingRevision = revision;
-const tabReady = chrome.tabs
-  .query({ active: true, currentWindow: true })
-  .then(([tab]) => {
-    targetId = tab?.id;
-  })
-  .catch(() => failed(copy.noTab));
-void tabReady.then(() => {
-  if (revision === openingRevision) return send('status');
-});
+void send('status');
