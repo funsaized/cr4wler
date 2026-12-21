@@ -85,7 +85,7 @@ test('first phone visit fits the screen and shows a bite without scrolling', asy
       const link = page.locator('.store-link');
       assert.match(
         await link.getAttribute('href'),
-        /^https:\/\/chromewebstore\.google\.com\/detail\/.*bnocpddjakljegjfehmjcpjbbilonmnf$/,
+        /^https:\/\/chromewebstore\.google\.com\/detail\/.*bgnmpndiddcnehnimlbggbgkafajjgnl$/,
       );
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
       const store = await link.boundingBox();
