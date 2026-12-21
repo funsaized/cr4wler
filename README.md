@@ -2,7 +2,7 @@
 
 A little neon spider walks across the page you’re reading and pulls words loose. Press **Esc** to put everything back and keep reading.
 
-[Try it now](https://cr4wler.s11a.com/) · [Add to Chrome](https://chromewebstore.google.com/detail/cr4wler-%E2%80%94-a-little-web-mi/bnocpddjakljegjfehmjcpjbbilonmnf) · [Privacy](PRIVACY.md) · [Changelog](CHANGELOG.md)
+[Try it now](https://cr4wler.s11a.com/) · [Add to Chrome](https://chromewebstore.google.com/detail/cr4wler-%E2%80%94-a-little-web-mi/bgnmpndiddcnehnimlbggbgkafajjgnl) · [Privacy](PRIVACY.md) · [Changelog](CHANGELOG.md)
 
 [![A jumping spider tears letters and loosens image tiles. A long-legged widow continues the trail, then Restore clears the page.](docs/cr4wler-demo.gif)](docs/cr4wler-demo.webm)
 
